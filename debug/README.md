@@ -50,12 +50,18 @@ run, because that is the one holding your code.
 ### Or with Compose
 
 ```bash
-docker compose -f docker-compose.yml -f docker-compose.debug.yml up --build
+podman compose -f docker-compose.yml -f docker-compose.debug.yml up --build
 ```
 
 [docker-compose.debug.yml](../docker-compose.debug.yml) is an overlay declaring
 only what differs — build target, container name, environment. Everything else
 comes from the base file, so the two cannot drift apart.
+
+The overlay also carries the Mailpit service and the SMTP settings pointing at it, so this
+route gets the same mail view as `start.sh` (see [Reading the mail](#reading-the-mail)). It is
+in the overlay and not in `docker-compose.yml`, which is the file you would actually deploy.
+Compose has no conditionals, so `MAILPIT_ENABLED` does not apply here — use
+`--scale mailpit=0` to leave it out.
 
 ---
 
@@ -102,10 +108,10 @@ There is **no separate debug Dockerfile.** The root [Dockerfile](../Dockerfile)
 has a `debug` target that reuses the same `build` stage as production:
 
 ```bash
-docker build --target debug --build-arg BUILD_CONFIGURATION=Debug .
+podman build --target debug --build-arg BUILD_CONFIGURATION=Debug .
 ```
 
-`BUILD_CONFIGURATION` defaults to `Release`, so a plain `docker build .` still
+`BUILD_CONFIGURATION` defaults to `Release`, so a plain `podman build .` still
 produces the production image unchanged. The debug target differs in four ways,
 each of them a reason it must never be deployed:
 
@@ -139,6 +145,61 @@ Each step exists because skipping it produces a confusing failure later:
 
 ---
 
+## Reading the mail
+
+`start.sh` runs Mailpit beside the stack: an SMTP sink that accepts everything the server
+sends, delivers none of it, and shows you what it got at **<http://127.0.0.1:8026>**.
+
+```bash
+curl -s http://127.0.0.1:8026/api/v1/messages | jq '.messages[0]'
+curl -s http://127.0.0.1:8026/api/v1/message/latest | jq -r '.HTML'
+curl -s -X DELETE http://127.0.0.1:8026/api/v1/messages      # clear the box
+```
+
+This is not a convenience any more. Several flows deliberately say nothing on screen, because
+the screen is visible to whoever is probing it, and the email is the whole message:
+
+| Flow | What arrives |
+|---|---|
+| Registration | the confirmation link — the only way to activate an account |
+| Registering an address that is already taken | a notice to the real owner |
+| Repeated failed sign-ins | "your account is temporarily locked", with the unlock time |
+| Signing in correctly to an unconfirmed address | a fresh confirmation link |
+| Password reset | the reset link |
+
+Those links point at the Blazor UI (`/confirm-email`, `/reset-password`), which then calls the
+API. To follow one without a browser, take its query string and call the API directly:
+`GET /api/account/confirm-email?email=…&token=…`.
+
+**Why 8026 and not 8025.** The staging stack runs its own Mailpit on 8025, and the two stacks
+are built to run side by side — binding the same host port twice fails whichever starts second.
+`MAILPIT_HOST_PORT=8025` in `.env` if you never run staging.
+
+**SMTP is published on `127.0.0.1:1025`**, unlike staging, which publishes none. That is the
+address `appsettings.json` already points at, so mail works for a server you run on the host
+with `dotnet run` or the **Auth Server (API)** launch configuration, not just the containerised
+one. Both ports are bound to the loopback address and never `0.0.0.0`: an SMTP sink accepts
+anything from anyone.
+
+**Mail is not delivered promptly after an outage.** The outbox retries up to
+`Email:Outbox:MaxAttempts` (5) with a backoff of `2^attempts` **minutes**, capped at 30, so a
+message that has already failed a few times waits minutes however quickly Mailpit appears, and
+anything that reached the limit is `Failed` for good. To flush what is still pending:
+
+```bash
+podman exec -e PGPASSWORD="$APP_DB_PASSWORD" pixsmith-postgres \
+  psql -U pixsmith_app -d pixsmith_auth \
+  -c "UPDATE \"EmailOutboxMessages\" SET \"NextAttemptAt\" = now() WHERE \"Status\" = 'Pending';"
+```
+
+`MAILPIT_ENABLED=false` leaves Mailpit out entirely; the server then keeps whatever
+`appsettings.json` configures rather than being pointed at a host that is not there.
+`./debug/stop.sh` leaves Mailpit running so an F5 cycle does not discard captured mail —
+`--all` and `--purge` stop it, and the mail goes with it (it is held inside the container, with
+no volume).
+
+---
+
 ## Gotchas
 
 **Plain HTTP.** The debug container serves HTTP on 8080. OpenIddict refuses
@@ -167,20 +228,35 @@ Database__Provider=Postgres
 
 ## Verified
 
-Exercised end to end on this machine:
+Exercised end to end on this machine, under **podman** (the whole list was re-run when the
+stack moved off docker):
 
-- `start.sh` brings the stack from nothing to ready, and is safe to re-run
+- `start.sh` brings the stack from nothing to ready, and is safe to re-run — cold run and
+  re-run both reach the ready block
+- Postgres reaches `healthy` in about 11s on a cold start. This works only because the build
+  passes `--format docker`: podman's default OCI format discards `HEALTHCHECK` silently, and
+  the readiness wait reads `.State.Health.Status`. The same Dockerfile built without the flag
+  inspects as `healthcheck: NONE`
 - both Dockerfile targets build; `--target runtime` is unaffected by the debug work
 - the debug image contains `vsdbg` and 9 PDBs
-- the server reaches Postgres over the network alias and issues a working token
-  (`grant_type=password` → 200, correct `sub` and roles)
-- `start.sh` asserts PID 1 is the app, vsdbg is present, and PDBs shipped
-- **auto-attach works**: driving vsdbg over `docker exec -i` — the exact transport
+- the server reaches Postgres over the network alias, applies migrations and serves
+  `/.well-known/openid-configuration` (200)
+- mail reaches Mailpit: the admin seed's confirmation on startup, and a registration's a
+  sweep later
+- `start.sh` asserts PID 1 is the app (`dotnet PixSmith.Authorization.API.dll`), vsdbg is
+  present, and PDBs shipped
+- **auto-attach works**: driving vsdbg over `podman exec -i` — the exact transport
   `pipeTransport` uses — a DAP `initialize` and then `attach` to `processId: 1`
-  both returned `success: true`, with no process picker involved
+  both returned `success: true`, with no process picker involved. Drive it as a real client
+  would, keeping the pipe open; piping both requests in one shot makes vsdbg see EOF and fail
+  the `initialize`, which is an artefact of the test and not of the transport
 
-- **breakpoints bind and hit**, confirmed in VS Code against this configuration —
-  so the `sourceFileMap` of `/src` → workspace is correct
+Not re-confirmed since the move to podman:
+
+- **breakpoints binding and hitting in the editor.** That was confirmed in VS Code under
+  docker, and the pieces it depends on — `processId: 1`, the vsdbg transport, the PDBs, the
+  `/src` build path — are all verified above, but pressing F5 is the only way to prove the
+  last step and it needs a person at the keyboard
 
 That last point depends on the container build path staying `/src`. If the
 `Dockerfile`'s `WORKDIR` changes, or a `PathMap` / `DeterministicSourcePaths`

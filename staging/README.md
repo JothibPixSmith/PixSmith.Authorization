@@ -52,6 +52,9 @@ once.
   Create and delete that client with the fixtures script's `oidf-client create|delete`, then
   restart without the variable. The exempt client may leave PKCE out, but `plain` is still
   refused. If you forget the delete, restarting without the variable puts PKCE back on it anyway.
+- **Mail:** every message the server sends is readable at <http://127.0.0.1:8025>. Several
+  flows now say nothing on screen and only tell the user by email, so this is where you
+  check them. See [Reading the mail](#reading-the-mail).
 - **`http://localhost:8090`** goes straight to the app, skipping the proxy. It exists only so
   you can confirm the app refuses protocol requests there. A real deployment must not expose
   this port.
@@ -62,7 +65,9 @@ once.
   browser doesn't get pinned to HTTPS for every local port. Seeing it needs a real hostname.
 - **Self-signed TLS** is fine for staging but not for production, where you need a real
   certificate.
-- **Email** goes to the same stub SMTP settings as Development (`localhost:1025`).
+- **Email** is captured, not delivered. Mailpit accepts everything and keeps it to itself,
+  so nothing reaches a real inbox and nothing exercises a real provider's rejections,
+  rate limits or spam filtering. See [Reading the mail](#reading-the-mail).
 
 ## Rate limits during a pen test
 
@@ -114,6 +119,68 @@ Two things to know:
 
 Confirmed on this stack with a two-minute cap: refreshes at 0, 20, 40, 60, 80 and 100 seconds
 all returned 200, and the one at 120 seconds returned `400 invalid_grant`.
+
+## Reading the mail
+
+Mailpit runs beside the stack as an SMTP sink: it accepts anything, delivers nothing, and shows
+you what it got. The staging server's SMTP settings point at it (`mailpit:1025`, no TLS, no
+credentials) — set by `start.sh`, not by `appsettings.json`, so no deployment can inherit them.
+
+```bash
+open http://127.0.0.1:8025                                   # web view
+curl -s http://127.0.0.1:8025/api/v1/messages | jq '.messages[0]'
+curl -s http://127.0.0.1:8025/api/v1/message/latest | jq -r '.HTML'
+curl -s -X DELETE http://127.0.0.1:8025/api/v1/messages      # clear the box
+```
+
+This matters more than it used to. These flows deliberately tell the user nothing on screen,
+because the screen is visible to whoever is probing it — the mail is the whole message:
+
+| Flow | What arrives |
+|---|---|
+| Registration | the confirmation link (the only way to activate an account) |
+| Registering an address that is already taken | a notice to the real owner |
+| Repeated failed sign-ins | "your account is temporarily locked", with the unlock time |
+| Signing in correctly to an unconfirmed address | a fresh confirmation link |
+| Password reset | the reset link |
+
+The confirmation and reset links point at the Blazor UI (`/confirm-email`, `/reset-password`),
+which then calls the API. To follow one without a browser, take its query string and call the
+API directly: `GET /api/account/confirm-email?email=…&token=…`.
+
+**Port 1025 is not published.** Mail reaches Mailpit over the container network only. An
+unauthenticated SMTP sink listening on the host is an open relay for anything else running
+there, and the auth server is the only thing that needs to send. The API and web view are bound
+to `127.0.0.1`, not `0.0.0.0`, for the same reason.
+
+**Messages live only inside the container** — in a temporary database under `/tmp` there, with
+no volume mounted — so they go when the container does. `./staging/stop.sh` leaves Mailpit
+running precisely so restarting the app does not throw away what it just sent; `--all` and
+`--purge` stop it, and the mail goes with it.
+
+**Mail queued while nothing was listening is not lost, but it is not prompt either.** The
+outbox retries up to `Email:Outbox:MaxAttempts` (5) with an exponential backoff of `2^attempts`
+**minutes**, capped at 30 — so a message that has already failed three times waits another
+eight, however quickly Mailpit appears. Anything that reached the attempt limit is `Failed` and
+will not be retried at all. Both are worth knowing before concluding that mail is broken:
+
+```bash
+podman exec -e PGPASSWORD="$(cat staging/secrets/db-app-password)" pixsmith-staging-postgres \
+  psql -U pixsmith_app -d pixsmith_auth \
+  -c 'SELECT "Status", count(*) FROM "EmailOutboxMessages" GROUP BY 1;'
+```
+
+To stop waiting and flush everything still pending now:
+
+```bash
+podman exec -e PGPASSWORD="$(cat staging/secrets/db-app-password)" pixsmith-staging-postgres \
+  psql -U pixsmith_app -d pixsmith_auth \
+  -c "UPDATE \"EmailOutboxMessages\" SET \"NextAttemptAt\" = now() WHERE \"Status\" = 'Pending';"
+```
+
+Two overrides: `STAGING_MAILPIT=false` leaves Mailpit out entirely (the server then keeps
+whatever `appsettings.json` configures, rather than being pointed at a host that is not there),
+and `STAGING_MAILPIT_PORT` moves the web view off 8025.
 
 ## Container engine
 

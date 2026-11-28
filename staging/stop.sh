@@ -2,11 +2,15 @@
 #
 # Stops the staging stack.
 #
-#   ./staging/stop.sh          remove the server and proxy; Postgres keeps running
-#   ./staging/stop.sh --all    also stop Postgres
+#   ./staging/stop.sh          remove the server and proxy; Postgres and Mailpit keep running
+#   ./staging/stop.sh --all    also stop Postgres and Mailpit
 #   ./staging/stop.sh --purge  delete everything: containers, volumes, network and
 #                              staging/secrets/ (they only make sense together — the
 #                              database volume holds the passwords the secrets record)
+#
+# Mailpit is left alone by the default mode on purpose. It holds the mail captured so far, and
+# only inside the container, so stopping it to restart the app would throw away the evidence of
+# what the app just sent.
 #
 set -euo pipefail
 
@@ -32,8 +36,9 @@ done
 
 case "$MODE" in
     --all|--purge)
-        $ENGINE stop pixsmith-staging-postgres >/dev/null 2>&1 && ok "stopped pixsmith-staging-postgres" \
-            || ok "pixsmith-staging-postgres was not running"
+        for c in pixsmith-staging-postgres pixsmith-staging-mailpit; do
+            $ENGINE stop "$c" >/dev/null 2>&1 && ok "stopped $c" || ok "$c was not running"
+        done
         ;;
 esac
 
@@ -42,7 +47,7 @@ if [ "$MODE" = --purge ]; then
     printf 'Type "purge" to confirm: '
     read -r confirm
     if [ "$confirm" = purge ]; then
-        $ENGINE rm -f pixsmith-staging-postgres >/dev/null 2>&1 || true
+        $ENGINE rm -f pixsmith-staging-postgres pixsmith-staging-mailpit >/dev/null 2>&1 || true
         $ENGINE volume rm pixsmith-staging-postgres-data pixsmith-staging-auth-data >/dev/null 2>&1 || true
         $ENGINE network rm "${STAGING_NETWORK:-pixsmith-staging}" >/dev/null 2>&1 || true
         rm -rf staging/secrets

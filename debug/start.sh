@@ -22,6 +22,14 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 REPO_ROOT="$PWD"
 
+# Defined before the configuration below, which validates its input with die(). A function
+# does not exist until its definition runs, so further down a bad value exited with
+# "die: command not found" and no explanation.
+step() { printf '\n\033[1;36m▸ %s\033[0m\n' "$*"; }
+ok()   { printf '  \033[32m✓\033[0m %s\n' "$*"; }
+warn() { printf '  \033[33m!\033[0m %s\n' "$*"; }
+die()  { printf '  \033[31m✗ %s\033[0m\n' "$*" >&2; exit 1; }
+
 # ── Configuration ────────────────────────────────────────────────────────────
 # Values come from .env when present so this matches what Compose would do.
 
@@ -30,6 +38,22 @@ if [ -f "$REPO_ROOT/.env" ]; then
     # shellcheck disable=SC1091
     source "$REPO_ROOT/.env"
     set +a
+fi
+
+# Podman by default, same as the staging stack. Set CONTAINER_ENGINE=docker to go back —
+# every command used here exists in both. The two keep separate container stores and
+# networks, so a stack started under one engine is invisible to the other: switching means
+# the old containers are still there, just not where this script is looking.
+ENGINE="${CONTAINER_ENGINE:-podman}"
+
+# Podman defaults to the OCI image format, which silently discards HEALTHCHECK — and the
+# Postgres readiness wait below reads .State.Health.Status, so without this the wait times
+# out on an otherwise healthy database. Docker builds in its own format already.
+BUILD_FORMAT=()
+# if/then rather than `[ ... ] && ...`: under `set -e` a false test as the last command of
+# the line would abort the script whenever the engine is docker.
+if [ "$ENGINE" = podman ]; then
+    BUILD_FORMAT=(--format docker)
 fi
 
 NETWORK="${DOCKER_NETWORK_NAME:-pixsmith-authorization}"
@@ -47,12 +71,40 @@ SERVER_IMAGE="${SERVER_IMAGE:-pixsmith/authserver:debug}"
 SERVER_HOST_PORT="${SERVER_HOST_PORT:-8080}"
 AUTH_BASE_URI="${AUTH_BASE_URI:-http://localhost:${SERVER_HOST_PORT}}"
 
-READY_TIMEOUT="${READY_TIMEOUT:-90}"
+# Mailpit: an SMTP sink with a web view and a JSON API, so the mail this server sends can be
+# read instead of vanishing into a connection refused. Set MAILPIT_ENABLED=false in .env to
+# leave it out, which also leaves the SMTP settings alone so the server keeps whatever
+# appsettings.json configures.
+#
+# Two deliberate differences from the staging stack:
+#
+#   • The web view is on 8026, because staging's is on 8025 and the two stacks are built to
+#     run side by side — binding the same host port twice would fail whichever started second.
+#     Set MAILPIT_HOST_PORT=8025 if you only ever run this one.
+#
+#   • SMTP *is* published here, on the loopback address. appsettings.json already points at
+#     localhost:1025, so this makes mail work for a server run on the host with `dotnet run`
+#     as well as the one in the container — which is the whole point of the debug stack.
+#     Staging publishes no SMTP port, because nothing on the host sends mail there.
+MAILPIT_ENABLED="${MAILPIT_ENABLED:-true}"
+MAILPIT_CONTAINER="${MAILPIT_CONTAINER:-pixsmith-mailpit}"
+MAILPIT_IMAGE="${MAILPIT_IMAGE:-axllent/mailpit:v1.34.0}"
+MAILPIT_HOST_PORT="${MAILPIT_HOST_PORT:-8026}"
+MAILPIT_SMTP_HOST_PORT="${MAILPIT_SMTP_HOST_PORT:-1025}"
+MAILPIT_URL="http://127.0.0.1:${MAILPIT_HOST_PORT}"
 
-step() { printf '\n\033[1;36m▸ %s\033[0m\n' "$*"; }
-ok()   { printf '  \033[32m✓\033[0m %s\n' "$*"; }
-warn() { printf '  \033[33m!\033[0m %s\n' "$*"; }
-die()  { printf '  \033[31m✗ %s\033[0m\n' "$*" >&2; exit 1; }
+case "$MAILPIT_ENABLED" in
+    true|false) ;;
+    *) die "MAILPIT_ENABLED must be true or false (it is '$MAILPIT_ENABLED')." ;;
+esac
+
+for port in "$MAILPIT_HOST_PORT" "$MAILPIT_SMTP_HOST_PORT"; do
+    case "$port" in
+        ''|*[!0-9]*) die "MAILPIT_HOST_PORT and MAILPIT_SMTP_HOST_PORT must be port numbers." ;;
+    esac
+done
+
+READY_TIMEOUT="${READY_TIMEOUT:-90}"
 
 # ── Admin seed password ──────────────────────────────────────────────────────
 # Checked here, before anything starts. The seeder refuses a password the Identity policy
@@ -84,16 +136,23 @@ if [ -n "${ADMIN_SEED_PASSWORD:-}" ]; then
     fi
 fi
 
-command -v docker >/dev/null 2>&1 || die "docker is not on PATH."
-docker info >/dev/null 2>&1 || die "the Docker daemon is not reachable. Is it running?"
+command -v "$ENGINE" >/dev/null 2>&1 || die "$ENGINE is not on PATH."
+
+# Podman is daemonless, so this is a sanity check on the installation rather than on a
+# service — but `podman info` still fails when, for instance, the rootless storage is in a
+# bad state, which is worth catching here rather than three commands later.
+$ENGINE info >/dev/null 2>&1 \
+    || die "$ENGINE is installed but not working ('$ENGINE info' failed). For podman this is
+     usually a rootless storage or subuid/subgid problem; for docker, a daemon that is
+     not running."
 
 # ── 1. Network ───────────────────────────────────────────────────────────────
 
 step "Network: $NETWORK"
-if docker network inspect "$NETWORK" >/dev/null 2>&1; then
+if $ENGINE network inspect "$NETWORK" >/dev/null 2>&1; then
     ok "already exists"
 else
-    docker network create "$NETWORK" >/dev/null
+    $ENGINE network create "$NETWORK" >/dev/null
     ok "created"
 fi
 
@@ -101,20 +160,21 @@ fi
 
 step "PostgreSQL: $PG_CONTAINER"
 
-pg_state="$(docker inspect -f '{{.State.Status}}' "$PG_CONTAINER" 2>/dev/null)" || pg_state=missing
+pg_state="$($ENGINE inspect -f '{{.State.Status}}' "$PG_CONTAINER" 2>/dev/null)" || pg_state=missing
 
 case "$pg_state" in
     running)
         ok "already running"
         ;;
     exited|created|paused)
-        docker start "$PG_CONTAINER" >/dev/null
+        $ENGINE start "$PG_CONTAINER" >/dev/null
         ok "restarted (was: $pg_state)"
         ;;
     missing)
-        if ! docker image inspect "$PG_IMAGE" >/dev/null 2>&1; then
+        if ! $ENGINE image inspect "$PG_IMAGE" >/dev/null 2>&1; then
             warn "image $PG_IMAGE not found — building it"
-            docker build -t "$PG_IMAGE" "$REPO_ROOT/docker/postgres" >/dev/null \
+            $ENGINE build ${BUILD_FORMAT[@]+"${BUILD_FORMAT[@]}"} \
+                -t "$PG_IMAGE" "$REPO_ROOT/docker/postgres" >/dev/null \
                 || die "failed to build $PG_IMAGE"
         fi
 
@@ -122,7 +182,7 @@ case "$pg_state" in
             "APP_DB_PASSWORD is not set and no Postgres container exists yet.
      Create one: cp docker/.env.example .env   (then edit the passwords)"
 
-        docker run -d --name "$PG_CONTAINER" \
+        $ENGINE run -d --name "$PG_CONTAINER" \
             --network "$NETWORK" \
             --network-alias postgres \
             -e POSTGRES_USER="$POSTGRES_USER" \
@@ -142,36 +202,85 @@ esac
 
 # An existing container may predate the network (e.g. created before this script)
 # and would then be invisible to the server under the hostname it dials.
-if ! docker inspect -f '{{range $k,$_ := .NetworkSettings.Networks}}{{$k}} {{end}}' \
+if ! $ENGINE inspect -f '{{range $k,$_ := .NetworkSettings.Networks}}{{$k}} {{end}}' \
         "$PG_CONTAINER" | grep -qw "$NETWORK"; then
     warn "not attached to $NETWORK — connecting it"
-    docker network connect --alias postgres "$NETWORK" "$PG_CONTAINER"
+    $ENGINE network connect --alias postgres "$NETWORK" "$PG_CONTAINER"
     ok "connected with alias 'postgres'"
 fi
 
 printf '  waiting for health'
 for _ in $(seq 1 "$READY_TIMEOUT"); do
-    [ "$(docker inspect -f '{{.State.Health.Status}}' "$PG_CONTAINER" 2>/dev/null)" = "healthy" ] && break
+    [ "$($ENGINE inspect -f '{{.State.Health.Status}}' "$PG_CONTAINER" 2>/dev/null)" = "healthy" ] && break
     printf '.'; sleep 1
 done
 printf '\n'
-[ "$(docker inspect -f '{{.State.Health.Status}}' "$PG_CONTAINER" 2>/dev/null)" = "healthy" ] \
-    || die "Postgres did not become healthy within ${READY_TIMEOUT}s. Logs: docker logs $PG_CONTAINER"
+[ "$($ENGINE inspect -f '{{.State.Health.Status}}' "$PG_CONTAINER" 2>/dev/null)" = "healthy" ] \
+    || die "Postgres did not become healthy within ${READY_TIMEOUT}s. Logs: $ENGINE logs $PG_CONTAINER"
 ok "healthy"
 
-# ── 3. Credentials actually work ─────────────────────────────────────────────
+# ── 3. Mailpit ───────────────────────────────────────────────────────────────
+# Before the server, so the first mail it tries to send has somewhere to go.
+
+if [ "$MAILPIT_ENABLED" = true ]; then
+    step "Mailpit: $MAILPIT_CONTAINER"
+
+    mp_state="$($ENGINE inspect -f '{{.State.Status}}' "$MAILPIT_CONTAINER" 2>/dev/null)" || mp_state=missing
+
+    case "$mp_state" in
+        running)
+            ok "already running"
+            ;;
+        exited|created|paused)
+            $ENGINE start "$MAILPIT_CONTAINER" >/dev/null
+            ok "restarted (was: $mp_state)"
+            ;;
+        missing)
+            $ENGINE image inspect "$MAILPIT_IMAGE" >/dev/null 2>&1 \
+                || $ENGINE pull "$MAILPIT_IMAGE" >/dev/null \
+                || die "could not pull $MAILPIT_IMAGE"
+
+            # Both ports on the loopback address, never 0.0.0.0: an SMTP sink accepts anything
+            # from anyone, so it is reachable from this machine and nowhere else.
+            $ENGINE run -d --name "$MAILPIT_CONTAINER" \
+                --network "$NETWORK" \
+                --network-alias mailpit \
+                -p "127.0.0.1:${MAILPIT_SMTP_HOST_PORT}:1025" \
+                -p "127.0.0.1:${MAILPIT_HOST_PORT}:8025" \
+                "$MAILPIT_IMAGE" >/dev/null \
+                || die "could not start $MAILPIT_CONTAINER. Is 127.0.0.1:${MAILPIT_HOST_PORT} or
+     127.0.0.1:${MAILPIT_SMTP_HOST_PORT} already taken? The staging stack uses 8025 for its
+     own Mailpit, and docker/.env.example documents MAILPIT_HOST_PORT."
+            ok "created"
+            ;;
+        *) die "$MAILPIT_CONTAINER is in an unexpected state: $mp_state" ;;
+    esac
+
+    printf '  waiting for the API'
+    for _ in $(seq 1 "$READY_TIMEOUT"); do
+        curl -fsS -o /dev/null "$MAILPIT_URL/api/v1/info" 2>/dev/null && break
+        printf '.'; sleep 1
+    done
+    printf '\n'
+    curl -fsS -o /dev/null "$MAILPIT_URL/api/v1/info" 2>/dev/null \
+        || die "Mailpit's API did not answer at $MAILPIT_URL. Logs: $ENGINE logs $MAILPIT_CONTAINER"
+    ok "SMTP at mailpit:1025 in the network, 127.0.0.1:${MAILPIT_SMTP_HOST_PORT} from the host"
+    ok "web view and API at $MAILPIT_URL"
+fi
+
+# ── 4. Credentials actually work ─────────────────────────────────────────────
 # Checked here so a password mismatch reads as a password mismatch, rather than
 # as an EF Core migration stack trace 30 seconds later.
 
 if [ -n "$APP_DB_PASSWORD" ]; then
-    if docker exec -e PGPASSWORD="$APP_DB_PASSWORD" "$PG_CONTAINER" \
+    if $ENGINE exec -e PGPASSWORD="$APP_DB_PASSWORD" "$PG_CONTAINER" \
             psql -h 127.0.0.1 -U "$APP_DB_USER" -d "$POSTGRES_DB" -tAc "SELECT 1" >/dev/null 2>&1; then
         ok "application role '$APP_DB_USER' can connect"
     else
         die "role '$APP_DB_USER' cannot connect to '$POSTGRES_DB' with the password in .env.
      The init script only runs on a fresh volume, so an existing database keeps its
      original password. Either fix .env, or change it in place:
-       docker exec $PG_CONTAINER psql -U $POSTGRES_USER -d $POSTGRES_DB \\
+       $ENGINE exec $PG_CONTAINER psql -U $POSTGRES_USER -d $POSTGRES_DB \\
          -c \"ALTER ROLE $APP_DB_USER WITH PASSWORD '<the password in .env>';\""
     fi
 else
@@ -179,7 +288,7 @@ else
 fi
 
 
-# ── 4. Provisioning keys (development only) ──────────────────────────────────
+# ── 5. Provisioning keys (development only) ──────────────────────────────────
 #
 # Tenant provisioning requires a quorum of offline signatures and fails closed when
 # none are enrolled, so without keys the debug stack cannot create a tenancy at all.
@@ -226,24 +335,38 @@ PROVISIONING_ENV+=(-e "TenantProvisioning__RequiredSignatures=${PROVISIONING_REQ
 
 ok "${#DEV_KEY_IDS[@]} keys enrolled, ${PROVISIONING_REQUIRED_SIGNATURES:-2} signatures required"
 
-# ── 5. Debug image ───────────────────────────────────────────────────────────
+# ── 6. Debug image ───────────────────────────────────────────────────────────
 
 step "Building $SERVER_IMAGE (target: debug)"
-docker build \
+$ENGINE build ${BUILD_FORMAT[@]+"${BUILD_FORMAT[@]}"} \
     --target debug \
     --build-arg BUILD_CONFIGURATION=Debug \
     -t "$SERVER_IMAGE" \
     "$REPO_ROOT" >/dev/null || die "debug image build failed. Re-run without >/dev/null to see why."
 ok "built"
 
-# ── 6. Auth server ───────────────────────────────────────────────────────────
+# ── 7. Auth server ───────────────────────────────────────────────────────────
+
+# Only point the server at Mailpit when Mailpit is running; otherwise it keeps whatever
+# appsettings.json says, rather than being aimed at a host that is not there. No TLS and no
+# credentials: MailKitSmtpSender authenticates only when a username is set.
+SMTP_ENV=()
+if [ "$MAILPIT_ENABLED" = true ]; then
+    SMTP_ENV=(
+        -e Email__Smtp__Host=mailpit
+        -e Email__Smtp__Port=1025
+        -e Email__Smtp__EnableSsl=false
+        -e Email__Smtp__Username=
+        -e Email__Smtp__Password=
+    )
+fi
 
 step "Auth server: $SERVER_CONTAINER"
 
 # Always recreated — this is the container holding the code you just changed.
-docker rm -f "$SERVER_CONTAINER" >/dev/null 2>&1 || true
+$ENGINE rm -f "$SERVER_CONTAINER" >/dev/null 2>&1 || true
 
-docker run -d --name "$SERVER_CONTAINER" \
+$ENGINE run -d --name "$SERVER_CONTAINER" \
     --network "$NETWORK" \
     -p "127.0.0.1:${SERVER_HOST_PORT}:8080" \
     -v pixsmith-auth-data:/app/data \
@@ -255,6 +378,7 @@ docker run -d --name "$SERVER_CONTAINER" \
     ${ADMIN_SEED_EMAIL:+-e AdminSeed__Email="$ADMIN_SEED_EMAIL"} \
     ${ADMIN_SEED_USERNAME:+-e AdminSeed__Username="$ADMIN_SEED_USERNAME"} \
     ${ADMIN_SEED_PASSWORD:+-e AdminSeed__Password="$ADMIN_SEED_PASSWORD"} \
+    ${SMTP_ENV[@]+"${SMTP_ENV[@]}"} \
     "${PROVISIONING_ENV[@]}" \
     "$SERVER_IMAGE" >/dev/null
 ok "started"
@@ -262,9 +386,9 @@ ok "started"
 printf '  waiting for HTTP'
 ready=""
 for _ in $(seq 1 "$READY_TIMEOUT"); do
-    if ! docker inspect -f '{{.State.Running}}' "$SERVER_CONTAINER" 2>/dev/null | grep -q true; then
+    if ! $ENGINE inspect -f '{{.State.Running}}' "$SERVER_CONTAINER" 2>/dev/null | grep -q true; then
         printf '\n'
-        docker logs --tail 30 "$SERVER_CONTAINER" 2>&1 | sed 's/^/     /'
+        $ENGINE logs --tail 30 "$SERVER_CONTAINER" 2>&1 | sed 's/^/     /'
         die "the server container exited during startup (logs above)."
     fi
     # Requires a 200 from the discovery document, not merely an open socket:
@@ -284,14 +408,14 @@ printf '\n'
     warn "last response from the discovery endpoint was HTTP ${code:-none}"
     curl -s "http://localhost:${SERVER_HOST_PORT}/.well-known/openid-configuration" 2>/dev/null \
         | head -5 | sed 's/^/     /'
-    docker logs --tail 20 "$SERVER_CONTAINER" 2>&1 | sed 's/^/     /'
+    $ENGINE logs --tail 20 "$SERVER_CONTAINER" 2>&1 | sed 's/^/     /'
     die "the server did not serve a valid discovery document within ${READY_TIMEOUT}s (details above)."
 }
 ok "serving at http://localhost:${SERVER_HOST_PORT}"
 
 # ── Ready ────────────────────────────────────────────────────────────────────
 
-# ── 7. The debugger's assumptions actually hold ──────────────────────────────
+# ── 8. The debugger's assumptions actually hold ──────────────────────────────
 #
 # .vscode/launch.json attaches to PID 1 with no process picker. That is only safe
 # because the image uses an exec-form ENTRYPOINT, so dotnet is PID 1 directly.
@@ -301,7 +425,7 @@ ok "serving at http://localhost:${SERVER_HOST_PORT}"
 
 step "Debugger preconditions"
 
-pid1_cmd="$(docker exec "$SERVER_CONTAINER" sh -c 'tr "\0" " " < /proc/1/cmdline' 2>/dev/null || true)"
+pid1_cmd="$($ENGINE exec "$SERVER_CONTAINER" sh -c 'tr "\0" " " < /proc/1/cmdline' 2>/dev/null || true)"
 case "$pid1_cmd" in
     *PixSmith.Authorization.API*)
         ok "PID 1 is the app process"
@@ -315,15 +439,15 @@ case "$pid1_cmd" in
         ;;
 esac
 
-if docker exec "$SERVER_CONTAINER" test -x /vsdbg/vsdbg 2>/dev/null; then
+if $ENGINE exec "$SERVER_CONTAINER" test -x /vsdbg/vsdbg 2>/dev/null; then
     ok "vsdbg present at /vsdbg/vsdbg"
 else
     die "vsdbg is missing from the image — the attach will fail.
-     Rebuild without cache: docker build --no-cache --target debug \\
+     Rebuild without cache: $ENGINE build --no-cache --target debug \\
        --build-arg BUILD_CONFIGURATION=Debug -t $SERVER_IMAGE ."
 fi
 
-pdb_count="$(docker exec "$SERVER_CONTAINER" sh -c 'ls /app/*.pdb 2>/dev/null | wc -l' || echo 0)"
+pdb_count="$($ENGINE exec "$SERVER_CONTAINER" sh -c 'ls /app/*.pdb 2>/dev/null | wc -l' || echo 0)"
 if [ "${pdb_count:-0}" -gt 0 ]; then
     ok "$pdb_count PDBs present — breakpoints can bind"
 else
@@ -337,5 +461,8 @@ printf '  auth server   http://localhost:%s\n' "$SERVER_HOST_PORT"
 printf '  discovery     http://localhost:%s/.well-known/openid-configuration\n' "$SERVER_HOST_PORT"
 printf '  postgres      127.0.0.1:%s  (as %s)\n' "$PG_HOST_PORT" "$APP_DB_USER"
 printf '  container     %s  (app is PID 1)\n' "$SERVER_CONTAINER"
-printf '  logs          docker logs -f %s\n' "$SERVER_CONTAINER"
+if [ "$MAILPIT_ENABLED" = true ]; then
+    printf '  mail          %s   (every message the server sends)\n' "$MAILPIT_URL"
+fi
+printf '  logs          %s logs -f %s\n' "$ENGINE" "$SERVER_CONTAINER"
 printf '  tear down     ./debug/stop.sh\n\n'

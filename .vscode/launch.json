@@ -31,8 +31,12 @@
       "request": "attach",
       "preLaunchTask": "debug: start container stack",
       "processId": "1",
+      // Podman, matching debug/start.sh. launch.json takes no variables with defaults, so
+      // this is the one place the engine is written out: if you run the stack with
+      // CONTAINER_ENGINE=docker, change this to "docker" as well or the attach will not
+      // find the container — the two engines keep separate container stores.
       "pipeTransport": {
-        "pipeProgram": "docker",
+        "pipeProgram": "podman",
         "pipeArgs": ["exec", "-i", "pixsmith-authserver-debug"],
         "debuggerPath": "/vsdbg/vsdbg",
         "pipeCwd": "${workspaceFolder}",

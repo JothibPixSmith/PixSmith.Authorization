@@ -27,6 +27,14 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 REPO_ROOT="$PWD"
 
+# Defined before the configuration below, which validates its input with die(). Further
+# down — where they used to be — a bad STAGING_* value exited with "die: command not
+# found" and no explanation, since a function does not exist until its definition runs.
+step() { printf '\n\033[1;36m▸ %s\033[0m\n' "$*"; }
+ok()   { printf '  \033[32m✓\033[0m %s\n' "$*"; }
+warn() { printf '  \033[33m!\033[0m %s\n' "$*"; }
+die()  { printf '  \033[31m✗ %s\033[0m\n' "$*" >&2; exit 1; }
+
 # ── Configuration ────────────────────────────────────────────────────────────
 # Deliberately not read from .env: that file configures the debug stack, and sharing it
 # would let a debug-only setting leak into what is meant to look like production.
@@ -60,6 +68,29 @@ SERVER_CONTAINER=pixsmith-staging-authserver
 SERVER_IMAGE=localhost/pixsmith/authserver:staging
 SERVER_VOLUME=pixsmith-staging-auth-data
 DIRECT_PORT="${STAGING_DIRECT_PORT:-8090}"
+
+# Mailpit: an SMTP sink with a web view and a JSON API, so the mail this server sends can be
+# read instead of vanishing into a connection refused. Staging only — it accepts anything from
+# anyone and stores it in the clear, which is exactly what makes it useful here and
+# unacceptable anywhere real. That is why it lives in this script and not in the image or in
+# appsettings.json, where a production deployment could inherit it.
+#
+# Skip it with STAGING_MAILPIT=false, which also leaves the SMTP settings alone so the server
+# keeps whatever appsettings.json configures.
+MAILPIT_CONTAINER=pixsmith-staging-mailpit
+MAILPIT_IMAGE=docker.io/axllent/mailpit:v1.34.0
+MAILPIT_ENABLED="${STAGING_MAILPIT:-true}"
+MAILPIT_UI_PORT="${STAGING_MAILPIT_PORT:-8025}"
+MAILPIT_URL="http://127.0.0.1:${MAILPIT_UI_PORT}"
+
+case "$MAILPIT_ENABLED" in
+    true|false) ;;
+    *) die "STAGING_MAILPIT must be true or false." ;;
+esac
+
+case "$MAILPIT_UI_PORT" in
+    ''|*[!0-9]*) die "STAGING_MAILPIT_PORT must be a port number." ;;
+esac
 
 PROXY_CONTAINER=pixsmith-staging-proxy
 PROXY_IMAGE=docker.io/library/nginx:1.27-alpine
@@ -121,11 +152,6 @@ esac
 # quietly get you a thirty-day cap when you asked for none. Refuse it instead.
 [ "$REFRESH_ABSOLUTE_SECONDS" -gt 0 ] 2>/dev/null \
     || die "STAGING_REFRESH_ABSOLUTE_SECONDS must be greater than zero: the server treats a non-positive cap as unset and uses its default."
-
-step() { printf '\n\033[1;36m▸ %s\033[0m\n' "$*"; }
-ok()   { printf '  \033[32m✓\033[0m %s\n' "$*"; }
-warn() { printf '  \033[33m!\033[0m %s\n' "$*"; }
-die()  { printf '  \033[31m✗ %s\033[0m\n' "$*" >&2; exit 1; }
 
 # Podman (netavark) exposes a network's subnets as .Subnets[].Subnet; Docker nests them
 # under .IPAM.Config[].Subnet. Each engine errors on the other's template, so try both —
@@ -283,7 +309,55 @@ printf '\n'
     || die "Postgres did not become healthy. Logs: $ENGINE logs $PG_CONTAINER"
 ok "healthy"
 
-# ── 4. Release image ─────────────────────────────────────────────────────────
+# ── 4. Mailpit ───────────────────────────────────────────────────────────────
+# Before the server, so the first mail it tries to send has somewhere to go.
+
+if [ "$MAILPIT_ENABLED" = true ]; then
+    step "Mailpit: $MAILPIT_CONTAINER"
+
+    mp_state="$($ENGINE inspect -f '{{.State.Status}}' "$MAILPIT_CONTAINER" 2>/dev/null)" || mp_state=missing
+    case "$mp_state" in
+        running) ok "already running" ;;
+        exited|created|paused) $ENGINE start "$MAILPIT_CONTAINER" >/dev/null; ok "restarted (was: $mp_state)" ;;
+        missing)
+            $ENGINE image inspect "$MAILPIT_IMAGE" >/dev/null 2>&1 \
+                || $ENGINE pull "$MAILPIT_IMAGE" >/dev/null \
+                || die "could not pull $MAILPIT_IMAGE"
+
+            # SMTP on 1025 is reachable inside the network and nowhere else: the auth server
+            # is the only thing that sends mail, and an open relay on the host — which is
+            # what an unauthenticated sink published to the host is — buys nothing for it.
+            # The API and web view are bound to the loopback address for the same reason.
+            $ENGINE run -d --name "$MAILPIT_CONTAINER" \
+                --network "$NETWORK" --network-alias mailpit \
+                -p "127.0.0.1:${MAILPIT_UI_PORT}:8025" \
+                "$MAILPIT_IMAGE" >/dev/null
+            ok "created"
+            ;;
+        *) die "$MAILPIT_CONTAINER is in an unexpected state: $mp_state" ;;
+    esac
+
+    printf '  waiting for the API'
+    for _ in $(seq 1 "$READY_TIMEOUT"); do
+        curl -fsS -o /dev/null "$MAILPIT_URL/api/v1/info" 2>/dev/null && break
+        printf '.'; sleep 1
+    done
+    printf '\n'
+    curl -fsS -o /dev/null "$MAILPIT_URL/api/v1/info" 2>/dev/null \
+        || die "Mailpit's API did not answer at $MAILPIT_URL. Logs: $ENGINE logs $MAILPIT_CONTAINER"
+    # Pins the intent above: an unauthenticated SMTP sink must not be reachable from the
+    # host, where anything else running would have an open relay. /dev/tcp rather than nc,
+    # which is not installed everywhere.
+    if timeout 2 bash -c 'exec 3<>/dev/tcp/127.0.0.1/1025' 2>/dev/null; then
+        die "something is accepting SMTP on 127.0.0.1:1025. Mailpit's SMTP port is meant to
+     stay inside the container network — check for a stray -p 1025:1025."
+    fi
+
+    ok "SMTP at mailpit:1025 (in-network only; not reachable from the host)"
+    ok "API and web view at $MAILPIT_URL"
+fi
+
+# ── 5. Release image ─────────────────────────────────────────────────────────
 
 step "Building $SERVER_IMAGE (target: runtime, Release)"
 $ENGINE build ${BUILD_FORMAT[@]+"${BUILD_FORMAT[@]}"} \
@@ -291,7 +365,22 @@ $ENGINE build ${BUILD_FORMAT[@]+"${BUILD_FORMAT[@]}"} \
     || die "image build failed. To see why: $ENGINE build --target runtime -t $SERVER_IMAGE ."
 ok "built"
 
-# ── 5. Auth server ───────────────────────────────────────────────────────────
+# ── 6. Auth server ───────────────────────────────────────────────────────────
+
+# The SMTP settings only point at Mailpit when Mailpit is running; otherwise the server keeps
+# whatever appsettings.json says, rather than being aimed at a host that does not exist.
+# No TLS and no credentials: it accepts anything, and MailKitSmtpSender authenticates only
+# when a username is set, so empty values keep the conversation plain.
+SMTP_ENV=()
+if [ "$MAILPIT_ENABLED" = true ]; then
+    SMTP_ENV=(
+        -e Email__Smtp__Host=mailpit
+        -e Email__Smtp__Port=1025
+        -e Email__Smtp__EnableSsl=false
+        -e Email__Smtp__Username=
+        -e Email__Smtp__Password=
+    )
+fi
 
 step "Auth server: $SERVER_CONTAINER"
 $ENGINE rm -f "$SERVER_CONTAINER" >/dev/null 2>&1 || true
@@ -317,6 +406,7 @@ $ENGINE run -d --name "$SERVER_CONTAINER" \
     -e RateLimiting__Enabled="$RATE_LIMITING_ENABLED" \
     -e RateLimiting__Auth__PermitLimit="$RATE_LIMIT_PERMITS" \
     -e RateLimiting__Auth__WindowSeconds="$RATE_LIMIT_WINDOW" \
+    ${SMTP_ENV[@]+"${SMTP_ENV[@]}"} \
     -e RefreshTokens__AbsoluteLifetimeSeconds="$REFRESH_ABSOLUTE_SECONDS" \
     -e RefreshTokens__SlidingLifetimeSeconds="$REFRESH_SLIDING_SECONDS" \
     -e AdminSeed__Email="$ADMIN_EMAIL" \
@@ -326,7 +416,7 @@ $ENGINE run -d --name "$SERVER_CONTAINER" \
     "$SERVER_IMAGE" >/dev/null
 ok "started"
 
-# ── 6. Proxy ─────────────────────────────────────────────────────────────────
+# ── 7. Proxy ─────────────────────────────────────────────────────────────────
 
 step "TLS proxy: $PROXY_CONTAINER ($PROXY_IP)"
 $ENGINE rm -f "$PROXY_CONTAINER" >/dev/null 2>&1 || true
@@ -340,7 +430,7 @@ $ENGINE run -d --name "$PROXY_CONTAINER" \
     "$PROXY_IMAGE" >/dev/null
 ok "started"
 
-# ── 7. Ready ─────────────────────────────────────────────────────────────────
+# ── 8. Ready ─────────────────────────────────────────────────────────────────
 
 curl_tls() { curl -s --cacert "$SECRETS/tls.crt" "$@"; }
 
@@ -365,7 +455,7 @@ printf '\n'
 }
 ok "serving at $BASE_URI"
 
-# ── 8. The production behaviour actually holds ───────────────────────────────
+# ── 9. The production behaviour actually holds ───────────────────────────────
 # Each of these is a property Development deliberately relaxes. Checked here so a stack
 # that quietly fell back to development behaviour does not report itself as ready.
 
@@ -405,6 +495,10 @@ printf '  auth server   %s   (self-signed: curl --cacert staging/secrets/tls.crt
 printf '  discovery     %s/.well-known/openid-configuration\n' "$BASE_URI"
 printf '  admin         %s / password in staging/secrets/admin-password\n' "$ADMIN_EMAIL"
 printf '  direct (bypass, should refuse)  http://localhost:%s\n' "$DIRECT_PORT"
+if [ "$MAILPIT_ENABLED" = true ]; then
+    printf '  mail          %s   (every message the server sends; API at %s/api/v1/messages)\n' \
+        "$MAILPIT_URL" "$MAILPIT_URL"
+fi
 printf '  logs          %s logs -f %s\n' "$ENGINE" "$SERVER_CONTAINER"
 printf '  tear down     ./staging/stop.sh   (--purge to delete data and secrets)\n\n'
 if [ "$ALLOW_PKCE_EXEMPT" = true ]; then

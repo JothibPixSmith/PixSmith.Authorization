@@ -21,7 +21,7 @@ Postgres and the auth server both in Docker. Everything is configured from a sin
 
 ```bash
 cp docker/.env.example .env     # then edit the passwords
-./debug/start.sh                # or: docker compose up --build
+./debug/start.sh                # or: podman compose up --build
 ```
 
 `.env` is gitignored. See [docker/README.md](docker/README.md) for the details and
@@ -104,23 +104,38 @@ procedure is in [docs/TENANT-PROVISIONING.md](docs/TENANT-PROVISIONING.md).
 Registration confirmation and password-reset emails are sent via SMTP, queued through an outbox and dispatched by a background service (`EmailOutboxDispatcher`) so a slow/unreachable mail server never blocks a request. `appsettings.json` defaults `Email:Smtp` to [Mailpit](https://mailpit.axllent.org/) (`localhost:1025`, no auth) so this works out of the box in dev:
 
 ```powershell
-docker run -d --name mailpit -p 1025:1025 -p 8025:8025 axllent/mailpit
+podman run -d --name mailpit -p 1025:1025 -p 8025:8025 axllent/mailpit
 ```
 
 View sent mail at `http://localhost:8025`. For production, override `Email:Smtp:Host/Port/Username/Password` via environment variables or `dotnet user-secrets` — same pattern as the Google/Microsoft OAuth credentials, not `appsettings.json`.
 
+Both stacks run Mailpit for you and point the server's SMTP settings at it, so the `podman run`
+above is only needed for a bare `dotnet run` with no stack at all:
+
+| Stack | Web view | SMTP from the host |
+|---|---|---|
+| `./debug/start.sh` | <http://127.0.0.1:8026> | `127.0.0.1:1025` — so a host-run server works too |
+| `./staging/start.sh` | <http://127.0.0.1:8025> | not published; mail stays inside the network |
+
+Several flows now tell the user nothing on screen and only send an email, so that is where to
+read them — see [debug/README.md](debug/README.md#reading-the-mail) and
+[staging/README.md](staging/README.md#reading-the-mail).
+
 ---
 
-## Running in Docker
+## Running in containers
 
-The project includes a `Dockerfile` (multi-stage, Linux) and a `docker-compose.yml`.
+The project includes a `Dockerfile` (multi-stage, Linux) and a `docker-compose.yml`. The
+commands below use podman, as both stacks do; `docker` works the same way. Note that
+`podman compose` needs a compose provider installed — `podman-compose`, or Docker's own
+`docker-compose` binary, which podman will drive.
 
 ```powershell
 # Build and start
-docker compose up --build
+podman compose up --build
 
 # Or pull and start a pre-built image
-docker compose up
+podman compose up
 ```
 
 The container listens on port **8080** (HTTP). For HTTPS in development, Visual Studio's Docker profile mounts the dev certificate automatically.

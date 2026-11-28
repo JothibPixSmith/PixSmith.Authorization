@@ -1,6 +1,6 @@
 # Debug overlay for docker-compose.yml.
 #
-#   docker compose -f docker-compose.yml -f docker-compose.debug.yml up --build
+#   podman compose -f docker-compose.yml -f docker-compose.debug.yml up --build
 #
 # Only the differences are declared here — Compose merges this on top of the base
 # file, so the service definition, network, volumes and Postgres dependency are
@@ -24,6 +24,38 @@ services:
     environment:
       - ASPNETCORE_ENVIRONMENT=Development
 
+      # Send mail to the sink below instead of nowhere. Compose appends to the base
+      # file's environment list rather than replacing it, so the base settings stand.
+      # No TLS and no credentials: MailKitSmtpSender authenticates only when a
+      # username is set, and Mailpit accepts anything regardless.
+      #
+      # Deliberately not in docker-compose.yml. That file is the one you would
+      # actually deploy, and a mail sink that accepts everything and delivers
+      # nothing has no business in it.
+      - Email__Smtp__Host=mailpit
+      - Email__Smtp__Port=1025
+      - Email__Smtp__EnableSsl=false
+      - Email__Smtp__Username=
+      - Email__Smtp__Password=
+
     # Keeps the container alive if the app process exits, so you can read the
     # logs instead of chasing a container that vanished.
     restart: "no"
+
+  # The same sink ./debug/start.sh runs, with the same names, ports and reasoning:
+  # the web view on 8026 because the staging stack's Mailpit holds 8025 and the two
+  # are built to run side by side, and SMTP published so a server run on the host
+  # with `dotnet run` reaches it too. Both on the loopback address and never
+  # 0.0.0.0 — an SMTP sink accepts anything from anyone.
+  #
+  # MAILPIT_ENABLED in .env is read by ./debug/start.sh, not by Compose, which has
+  # no conditionals. To leave it out of a Compose run: --scale mailpit=0
+  mailpit:
+    image: axllent/mailpit:v1.34.0
+    container_name: pixsmith-mailpit
+    ports:
+      - "127.0.0.1:${MAILPIT_SMTP_HOST_PORT:-1025}:1025"
+      - "127.0.0.1:${MAILPIT_HOST_PORT:-8026}:8025"
+    restart: unless-stopped
+    networks:
+      - authserver-network

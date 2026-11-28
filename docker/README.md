@@ -1,6 +1,12 @@
-# Docker
+# Containers
 
 Runs the auth server against PostgreSQL.
+
+Commands here use **podman**, which is what `debug/start.sh` and `staging/start.sh` use.
+They all work unchanged under `docker` if you prefer — but the two engines keep separate
+container stores and networks, so pick one and stay with it, or you will be hunting for
+containers the other engine is holding. The folder, `docker-compose.yml` and `Dockerfile`
+keep their names: that is what the tooling looks for.
 
 ```
 docker/
@@ -20,7 +26,7 @@ The auth server's own image is built from the `Dockerfile` at the repository roo
 
 ```bash
 cp docker/.env.example .env      # then edit the passwords
-docker compose up --build
+podman compose up --build
 ```
 
 The auth server comes up on <http://localhost:8080>. EF Core migrations run automatically at
@@ -37,11 +43,11 @@ from the network. If you never need `psql` from the host, delete the `ports:` bl
 Without the Compose plugin, or when you want the database up before the auth server exists:
 
 ```bash
-docker network create pixsmith-authorization        # once
+podman network create pixsmith-authorization        # once
 
-docker build -t pixsmith/postgres:17 docker/postgres
+podman build -t pixsmith/postgres:17 docker/postgres
 
-docker run -d --name pixsmith-postgres \
+podman run -d --name pixsmith-postgres \
   --env-file .env \
   --network pixsmith-authorization \
   --network-alias postgres \
@@ -58,8 +64,8 @@ reachable from the host but invisible to the auth server under the hostname it a
 Verify both halves:
 
 ```bash
-docker inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{$k}} {{$v.Aliases}}{{end}}' pixsmith-postgres
-docker run --rm --network pixsmith-authorization postgres:17-alpine getent hosts postgres
+podman inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{$k}} {{$v.Aliases}}{{end}}' pixsmith-postgres
+podman run --rm --network pixsmith-authorization postgres:17-alpine getent hosts postgres
 ```
 
 > **If you created the network by hand, tell Compose about it.** `docker-compose.yml` defaults
@@ -67,8 +73,8 @@ docker run --rm --network pixsmith-authorization postgres:17-alpine getent hosts
 > pre-existing one that lacks its labels. Set `DOCKER_NETWORK_EXTERNAL=true` in `.env` so it
 > joins yours instead of trying to create it.
 
-`docker run` has no equivalent of `depends_on: service_healthy`. If you start the auth server
-manually too, wait for `docker inspect -f '{{.State.Health.Status}}' pixsmith-postgres` to
+`podman run` has no equivalent of `depends_on: service_healthy`. If you start the auth server
+manually too, wait for `podman inspect -f '{{.State.Health.Status}}' pixsmith-postgres` to
 report `healthy` first, or startup migrations will fail against a database that is still
 initialising.
 
@@ -96,13 +102,13 @@ their own adventure. Long and alphanumeric beats short and clever.
 
 Everything in `postgres/init/` is executed by the official entrypoint **only when the data
 directory is empty** — that is, on the very first start of a fresh volume. It does not re-run
-on `docker compose restart`, on `up` against an existing volume, or when you edit the script.
+on `podman compose restart`, on `up` against an existing volume, or when you edit the script.
 
 To pick up a change to the init scripts you must discard the data:
 
 ```bash
-docker compose down -v        # -v deletes the volumes — destroys the database
-docker compose up --build
+podman compose down -v        # -v deletes the volumes — destroys the database
+podman compose up --build
 ```
 
 For a database that already has data, apply the change as a normal migration or `psql` command
@@ -143,22 +149,31 @@ These carry over from the main [production checklist](../README.md):
 - **Rotate `M2M_CLIENT_SECRET`.** The seeded default is in the repository.
 - **Terminate TLS in front of the auth server.** The runtime image serves plain HTTP on 8080 by
   design; put a reverse proxy in front and set `AUTH_BASE_URI` to the public HTTPS URL.
-- **Back up `postgres-data`.** `docker compose down -v` is one keystroke away from `down`.
+- **Back up `postgres-data`.** `podman compose down -v` is one keystroke away from `down`.
 
 ---
 
 ## Verified
 
-The image and role setup were exercised directly (`docker build` + `docker run`, no Compose):
+The image and role setup were exercised directly (`build` + `run`, no Compose). The original
+run was under docker; the rows marked **(podman)** were re-confirmed under podman when the
+scripts moved to it:
 
-- container reaches `healthy` in ~6s via the `pg_isready` health check
+- container reaches `healthy` via the `pg_isready` health check — ~6s under docker, ~11s under
+  podman on a cold start **(podman)**
+- **(podman)** the health check survives the build only because the scripts pass
+  `--format docker`. Podman's default OCI format discards `HEALTHCHECK` silently: the same
+  Dockerfile built without the flag inspects as `healthcheck: NONE`, and the readiness wait
+  that reads `.State.Health.Status` then waits for a status that never arrives
 - the init script creates the app role correctly even when the password contains `'` and `"`
   — values are passed as psql variables, so they cannot break out into SQL
 - the app role can create and drop tables in its own schema, **cannot** create roles, and
   **cannot** connect to the `postgres` maintenance database
 - the auth server, pointed at this container as the app role, applied all migrations and
   created 18 tables, seeded the admin user and OIDC clients, and issued a working access token
+- **(podman)** `debug/start.sh` brings this container up and confirms the app role can connect
 
 The `docker-compose.yml` itself is valid YAML with the expected services, volumes and health
-dependency, but was **not** run end to end — no Compose plugin is installed in this environment.
-Expect to shake out environment-specific issues on your first `docker compose up`.
+dependency, but was **not** run end to end — no compose provider is installed in this
+environment (`podman compose` needs `podman-compose` or Docker's `docker-compose`, and neither
+is present). Expect to shake out environment-specific issues on your first `podman compose up`.

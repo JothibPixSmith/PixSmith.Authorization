@@ -18,13 +18,23 @@ cd src/AuthServer/AuthServer.API && dotnet run
 dotnet test tests/PixSmith.Authorization.UnitTests
 dotnet test tests/PixSmith.Authorization.IntegrationTests
 
-# Debug against Postgres in containers (VS Code: F5 -> "Attach to Auth Server (container)")
+# Debug against Postgres in containers, under podman (VS Code: F5 -> "Attach to Auth
+# Server (container)"). CONTAINER_ENGINE=docker switches engine, but .vscode/launch.json
+# names podman for the debugger pipe and has to be changed with it.
 ./debug/start.sh
 
 # Production-shaped staging stack: Release image, Staging environment, TLS proxy at
-# https://localhost:8443. No debugger. Uses podman (CONTAINER_ENGINE=docker to switch).
-# The debug stack above still uses docker. See staging/README.md.
+# https://localhost:8443. No debugger. Both stacks use podman (CONTAINER_ENGINE=docker to
+# switch). See staging/README.md.
 ./staging/start.sh
+
+# Mail either stack sends (Mailpit, a sink — nothing is delivered): the debug stack's is at
+# http://127.0.0.1:8026, staging's at http://127.0.0.1:8025. Different ports so both stacks
+# can run at once. Several flows deliberately say nothing on screen and only tell the user by
+# email, so this is where confirmation links, reset links and lockout notices are read. Both
+# are configured by the start scripts, never appsettings.json. The debug one also publishes
+# SMTP on 127.0.0.1:1025, so a host-run `dotnet run` sends there too; staging publishes none.
+curl -s http://127.0.0.1:8026/api/v1/message/latest | jq -r '.HTML'
 ```
 
 No lint tooling is configured beyond `<Nullable>enable</Nullable>` and `<ImplicitUsings>enable</ImplicitUsings>` in all projects.
