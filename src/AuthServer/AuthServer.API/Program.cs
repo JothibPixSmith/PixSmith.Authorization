@@ -1,4 +1,5 @@
 ﻿using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
 using Microsoft.OpenApi;
 using PixSmith.Authorization.API;
 using PixSmith.Authorization.API.Security;
@@ -7,6 +8,12 @@ using PixSmith.Authorization.Services;
 using Serilog;
 
 var builder = WebApplication.CreateBuilder(args);
+
+// Kestrel announces `Server: Kestrel` on every response. The TLS proxy overwrites it with
+// its own, so this only shows on a deployment that exposes the app directly — but a header
+// naming the stack is reconnaissance and nothing reads it, so it costs nothing to drop.
+// The proxy's own banner is suppressed with `server_tokens off;`; see staging/nginx.conf.
+builder.WebHost.ConfigureKestrel(options => options.AddServerHeader = false);
 
 // ─── Logging ─────────────────────────────────────────────────────────────────
 
@@ -29,7 +36,12 @@ builder.Services.AddHostedService<TenantBackfillSeeder>();
 
 // Controllers + Swagger.
 // Views are needed for the server-rendered login page that backs /connect/authorize.
-builder.Services.AddControllersWithViews();
+builder.Services.AddControllersWithViews()
+	// Refuses a NUL character in any string on any request DTO, for every endpoint that
+	// takes a JSON body. See NulRejectingStringConverter; NulByteGuard below covers the
+	// path, query string and form, which model binding never reaches.
+	.AddJsonOptions(options => options.JsonSerializerOptions.Converters.Add(
+		new PixSmith.Authorization.API.Security.NulRejectingStringConverter()));
 builder.Services.AddAuthRateLimiting(builder.Configuration);
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen(c =>
@@ -81,6 +93,19 @@ using (var scope = app.Services.CreateScope())
 	}
 }
 
+// Same reason, one line later: Identity:PasswordResetTokenSeconds is validated when these
+// options are first built, and that has to be now rather than the first time somebody forgets
+// their password — a reset that fails because of a configuration error is indistinguishable,
+// from the outside, from a reset that fails because the token was forged.
+{
+	var resetTokens = app.Services.GetRequiredService<
+		IOptions<PixSmith.Authorization.Services.Security.PasswordResetTokenProviderOptions>>()
+		.Value;
+
+	app.Logger.LogInformation(
+		"Password-reset links expire after {Lifetime}.", resetTokens.TokenLifespan);
+}
+
 if (app.Environment.IsDevelopment())
 {
 	app.UseSwagger();
@@ -105,6 +130,12 @@ else
 	// Only emitted on HTTPS responses, so it relies on the forwarded scheme above.
 	app.UseHsts();
 }
+
+// Before the static files, the router and the endpoints: a NUL character cannot be a
+// legitimate part of any input here, and letting one through meant a 500 out of the
+// database driver. Deliberately ahead of UseRateLimiter — rejecting here costs a string
+// scan and no database round trip, so it is cheaper than the bucket that would meter it.
+app.UseNulByteGuard();
 
 app.UseBlazorFrameworkFiles();
 app.UseStaticFiles();

@@ -7,7 +7,13 @@ namespace PixSmith.Authorization.Services.Interfaces
 	public interface IEmailService
 	{
 		Task SendEmailConfirmationAsync(string email, string confirmationLink, CancellationToken ct = default);
-		Task SendPasswordResetAsync(string email, string resetLink, CancellationToken ct = default);
+		/// <param name="validFor">
+		/// How long the link will work. Stated in the body on purpose: the lifetime is 30
+		/// minutes rather than Identity's default day, and a link that has quietly died
+		/// answers with the same "Invalid or expired reset request." as a forged one, so a
+		/// reader who is not told has no way to tell "too late" from "broken".
+		/// </param>
+		Task SendPasswordResetAsync(string email, string resetLink, TimeSpan validFor, CancellationToken ct = default);
 		Task SendWelcomeEmailAsync(string email, string fullName, CancellationToken ct = default);
 
 		/// <summary>

@@ -153,6 +153,34 @@ esac
 [ "$REFRESH_ABSOLUTE_SECONDS" -gt 0 ] 2>/dev/null \
     || die "STAGING_REFRESH_ABSOLUTE_SECONDS must be greater than zero: the server treats a non-positive cap as unset and uses its default."
 
+# Password-reset token lifetime (CR-17). Unset by default, unlike the refresh lifetimes above:
+# the production figure is 30 minutes rather than 30 days, so there is nothing a check cannot
+# simply wait out, and staging should run the production number unless asked otherwise.
+#
+#   STAGING_RESET_TOKEN_SECONDS=60 ./staging/start.sh   # a link that dies in a minute
+#   ./staging/start.sh                                  # appsettings.json's 30 minutes
+#
+# Seconds rather than minutes because a check that waits for a link to expire wants 60s, not
+# 60 minutes. The server validates it as well and refuses to start on a bad value; this is here
+# so the answer comes from the script rather than from a container that boots and dies.
+RESET_TOKEN_MAX=86400   # 24 hours — keep in step with PasswordResetTokenProviderOptions
+RESET_TOKEN_ENV=()
+RESET_TOKEN_SECONDS="${STAGING_RESET_TOKEN_SECONDS:-}"
+
+if [ -n "$RESET_TOKEN_SECONDS" ]; then
+    case "$RESET_TOKEN_SECONDS" in
+        # A negative is well-formed and out of range, not malformed; saying "not a whole
+        # number" about -60 sends the reader looking for a typo that is not there.
+        -[0-9]*)  die "STAGING_RESET_TOKEN_SECONDS is $RESET_TOKEN_SECONDS. It must be greater than zero: a zero or negative lifetime would refuse every reset link the moment it was sent. Unset it for the production lifetime." ;;
+        *[!0-9]*) die "STAGING_RESET_TOKEN_SECONDS must be a whole number of seconds." ;;
+    esac
+    [ "$RESET_TOKEN_SECONDS" -gt 0 ] 2>/dev/null \
+        || die "STAGING_RESET_TOKEN_SECONDS must be greater than zero: a zero lifetime would refuse every reset link the moment it was sent. Unset it for the production lifetime."
+    [ "$RESET_TOKEN_SECONDS" -le "$RESET_TOKEN_MAX" ] 2>/dev/null \
+        || die "STAGING_RESET_TOKEN_SECONDS is $RESET_TOKEN_SECONDS, over the ${RESET_TOKEN_MAX}s (24h) the server accepts. It would refuse to start."
+    RESET_TOKEN_ENV=(-e Identity__PasswordResetTokenSeconds="$RESET_TOKEN_SECONDS")
+fi
+
 # Podman (netavark) exposes a network's subnets as .Subnets[].Subnet; Docker nests them
 # under .IPAM.Config[].Subnet. Each engine errors on the other's template, so try both —
 # and a non-existent network fails both, which is the signal to create it.
@@ -409,6 +437,7 @@ $ENGINE run -d --name "$SERVER_CONTAINER" \
     ${SMTP_ENV[@]+"${SMTP_ENV[@]}"} \
     -e RefreshTokens__AbsoluteLifetimeSeconds="$REFRESH_ABSOLUTE_SECONDS" \
     -e RefreshTokens__SlidingLifetimeSeconds="$REFRESH_SLIDING_SECONDS" \
+    ${RESET_TOKEN_ENV[@]+"${RESET_TOKEN_ENV[@]}"} \
     -e AdminSeed__Email="$ADMIN_EMAIL" \
     -e AdminSeed__Username=admin \
     -e AdminSeed__Password="$ADMIN_PASSWORD" \
@@ -488,6 +517,22 @@ swagger="$(curl_tls -o /dev/null -w '%{http_code}' "$BASE_URI/swagger/index.html
 [ "$swagger" != 200 ] || die "Swagger is being served — the server is running with development settings."
 ok "Swagger is not served"
 
+# CR-16. The version is what matters: it maps onto the CVE list for the exact build. The
+# product name survives `server_tokens off;` and would need the headers-more module.
+banner="$(curl_tls -I "$BASE_URI/.well-known/openid-configuration" \
+    | sed -n 's/^[Ss]erver: *//p' | tr -d '\r')"
+case "$banner" in
+    *[0-9].[0-9]*) die "the proxy advertises '$banner'. server_tokens off; is missing from staging/nginx.conf." ;;
+esac
+ok "proxy advertises no version ('${banner:-no Server header}')"
+
+# CR-15. A NUL used to reach the database and come back as a 500 with a stack trace; the only
+# acceptable answer is a 400. Checked here because the finding was about what a real request
+# does to a real server, and the integration suite runs on SQLite, which does not raise it.
+nul="$(curl_tls -o /dev/null -w '%{http_code}' "$BASE_URI/.well-known/openid-configuration?probe=%00" || true)"
+[ "$nul" = 400 ] || die "a NUL byte in the query string returned $nul, not 400. NulByteGuard is not in the pipeline."
+ok "a NUL byte in the query string is refused with 400"
+
 # ── Summary ──────────────────────────────────────────────────────────────────
 
 printf '\n\033[1;32m▸ Staging stack ready\033[0m\n'
@@ -504,6 +549,10 @@ printf '  tear down     ./staging/stop.sh   (--purge to delete data and secrets)
 if [ "$ALLOW_PKCE_EXEMPT" = true ]; then
     warn "PKCE exemptions are ON. Delete the test client when done (PixSmith.PenTesting: ./tools/staging/seed-fixtures.py oidf-client delete)"
     warn "and restart without STAGING_ALLOW_PKCE_EXEMPT."
+    printf '\n'
+fi
+if [ -n "$RESET_TOKEN_SECONDS" ]; then
+    warn "Password-reset links expire after ${RESET_TOKEN_SECONDS}s, not the production lifetime. Restart without STAGING_RESET_TOKEN_SECONDS to put it back."
     printf '\n'
 fi
 if [ "$REFRESH_ABSOLUTE_SECONDS" != "$REFRESH_ABSOLUTE_DEFAULT" ] \

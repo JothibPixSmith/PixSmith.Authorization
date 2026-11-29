@@ -156,6 +156,67 @@ says so, and a test asserts that phrase). `debug/start.sh` checks the same two r
 `.env` before it starts a container, using the same list file, so the answer comes from the
 script rather than from a container that boots and dies.
 
+**A NUL byte is refused at the edge, not in the database.** `U+0000` in a query string or a
+form reached persistence, where Postgres answered `22021: invalid byte sequence for encoding
+"UTF8": 0x00` and the `DbUpdateException` went unhandled — a 500 from `/connect/authorize`,
+`/connect/token` and `/api/account/register` alike, with a stack trace in Development and, on
+the registration endpoint, in place of the byte-identical response that stops it enumerating
+accounts. Worse on the default provider: SQLite stores the embedded NUL instead of refusing it.
+`NulByteGuard` (middleware, ahead of the router and the limiter — a string scan is cheaper than
+the bucket that would meter it) answers 400 for the path, the query and the form, in the OAuth
+`{"error":"invalid_request"}` shape under `/connect/*` and ProblemDetails elsewhere; it never
+redirects to `redirect_uri`, which may itself be the tainted parameter. Two things about the
+form branch: ASP.NET's own urlencoded reader already refuses a NUL, but it throws
+`InvalidDataException` wherever the form is *first* read — inside OpenIddict's pipeline for
+`/connect/token`, where nothing catches it — so the guard reads the form itself to put that
+exception somewhere answerable, and it answers 400 for **any** body that reader rejects, not
+just the NUL case. Multipart gets no such check from the framework, which is what the guard's
+own field scan is for. JSON bodies go through `NulRejectingStringConverter` instead, because
+model binding gets there first; it is registered on `AddJsonOptions`, so it covers every string
+on every DTO including ones added later. Its `ReadAsPropertyName`/`WriteAsPropertyName`
+overrides are not optional — without them every `Dictionary<string, …>` request shape throws
+`NotSupportedException` the moment the converter is registered. A `%00` in the *path* never
+reaches any of this: nginx and Kestrel both refuse it in the request line.
+
+**Neither proxy nor app announces its version.** `server_tokens off;` in `staging/nginx.conf`
+turns `Server: nginx/1.27.5` into `Server: nginx`, on the proxy's own error pages as well as in
+the header — that version string maps straight onto the CVE list for the exact build. Dropping
+the product name too needs the third-party `headers-more` module, which the official image does
+not carry. The production proxy owes the same directive; it is on the deployment checklist in
+`README.md`. Kestrel's own `Server: Kestrel` is off as well (`AddServerHeader = false`): the
+proxy overwrites it, so it only shows on a deployment exposing the app directly, and nothing
+reads it.
+
+**A reset link lasts 30 minutes, and has its own token provider so that it can.** Identity's
+default is one day, because nothing configured otherwise — and a reset link is a bearer
+credential delivered by email, so it goes on existing in mailboxes, archives, forwarded threads
+and whatever browser opened it (ASVS 5.0 6.4.1). Setting
+`DataProtectionTokenProviderOptions.TokenLifespan` would have been the obvious fix and the wrong
+one: email confirmation shares those options, and somebody can fairly confirm an address the
+next morning. So `PasswordResetTokenProviderOptions` subclasses it,
+`PasswordResetTokenProvider<TUser>` subclasses `DataProtectorTokenProvider<TUser>` taking the
+derived options (`IOptions<T>` is covariant, which is the whole mechanism), and
+`options.Tokens.PasswordResetTokenProvider` points reset at it — that last line is the one whose
+absence leaves everything registered, nothing used and every token still living a day, so there
+is a test asserting it. `UserService.ForgotPasswordAsync` and `AdminService.ResetPasswordAsync`
+needed no change. The provider's `Name` is its own data-protection purpose, so a confirmation or
+two-factor token cannot be presented as a reset (and links issued before this existed stop
+validating). `Identity:PasswordResetTokenSeconds` configures it; zero, negative, non-numeric or
+over 24 hours fails startup, because both bad directions are silent — too long shows up only
+when a leaked link still works next week, and too short answers `Invalid or expired reset
+request.`, which is what a forged token gets, so it reads as a reset bug.
+
+Two things about how it is wired. The lifetime is bound from `IConfiguration` rather than read
+inside `AddInfrastructure`: a host may add configuration sources *after* that runs, which is
+exactly what `WebApplicationFactory` does, so reading it there silently ignored the integration
+suite's one-second override. Validation therefore happens when the options are first built, and
+`Program.cs` builds them during startup — next to the `CommonPasswordList` resolution, for the
+same reason — so a bad value still stops the server rather than surfacing on somebody's
+forgotten password. And the figure is passed to `SendPasswordResetAsync` and quoted in the mail,
+so the number the user is told and the number the provider enforces cannot drift apart. Expiry
+is independent of invalidation: the security stamp still kills a link on any password change,
+which is what makes it single-use.
+
 **The login page executes no JavaScript.** It is served with
 `default-src 'none'; style-src 'self'; …` and its styles come from `/css/auth.css` in the API's
 own `wwwroot`, not a CDN. If you add a utility class to a view, add the rule to that file — there

@@ -3,6 +3,7 @@ using PixSmith.Authorization.Domain.Results;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 using PixSmith.Authorization.DataContext;
 using PixSmith.Authorization.Repositories.Interfaces;
 using PixSmith.Authorization.Services.Interfaces;
@@ -38,6 +39,9 @@ public sealed class UserService : IUserService
 	private readonly UserManager<IdentityUser<Guid>> userManager;
 	private readonly string frontendBaseUri;
 	private readonly ILogger<UserService> logger;
+	// Told to the user in the reset email, so the number in the message and the number the
+	// token provider enforces are the same one. See PasswordResetTokenProviderOptions.
+	private readonly TimeSpan resetTokenLifetime;
 
 	public UserService(
 	IUserRepository repository,
@@ -45,6 +49,7 @@ public sealed class UserService : IUserService
 	IEmailService emailService,
 	UserManager<IdentityUser<Guid>> userManager,
 	IConfiguration configuration,
+	IOptions<Security.PasswordResetTokenProviderOptions> resetTokenOptions,
 	ILogger<UserService> logger)
 	{
 		this.repository = repository;
@@ -53,6 +58,7 @@ public sealed class UserService : IUserService
 		this.userManager = userManager;
 		this.frontendBaseUri = (configuration["OpenIddict:BlazorClient:BaseUri"] ?? string.Empty).TrimEnd('/');
 		this.logger = logger;
+		this.resetTokenLifetime = resetTokenOptions.Value.TokenLifespan;
 	}
 
 	public async Task<Result<UserDto>> RegisterAsync(RegisterUserRequest request, CancellationToken ct = default)
@@ -154,7 +160,8 @@ public sealed class UserService : IUserService
 		var token = await this.userManager.GeneratePasswordResetTokenAsync(identityUser);
 		var link = $"{this.frontendBaseUri}/reset-password?email={Uri.EscapeDataString(request.Email)}&token={Uri.EscapeDataString(token)}";
 
-		await this.emailService.SendPasswordResetAsync(request.Email, link, ct);
+		await this.emailService.SendPasswordResetAsync(
+			request.Email, link, this.resetTokenLifetime, ct);
 
 		return Result.Success();
 	}

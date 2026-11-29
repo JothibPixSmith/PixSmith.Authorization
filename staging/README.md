@@ -36,6 +36,8 @@ once.
 - the environment is Staging
 - the image has no SDK or debugger
 - Swagger is not served
+- the proxy's `Server` header carries no version (`server_tokens off;` in [nginx.conf](nginx.conf))
+- a NUL byte in the query string is refused with 400, not 500 — checked here because the integration suite runs on SQLite, which does not raise the Postgres error the finding was about
 
 ## Using it
 
@@ -119,6 +121,41 @@ Two things to know:
 
 Confirmed on this stack with a two-minute cap: refreshes at 0, 20, 40, 60, 80 and 100 seconds
 all returned 200, and the one at 120 seconds returned `400 invalid_grant`.
+
+## Password-reset link lifetime
+
+A reset link lasts **30 minutes** (`Identity:PasswordResetTokenSeconds`, in seconds), not the
+one day Identity defaults to when nothing configures it. A reset link is a bearer credential
+delivered by email, so it goes on existing in mailboxes, mail archives, forwarded threads and
+whatever browser opened it (ASVS 5.0 6.4.1). The figure is quoted in the email, so changing it
+changes what the user is told.
+
+It is deliberately a separate token provider from the one email confirmation uses, so
+shortening reset does not shorten confirmation — somebody can fairly confirm an address the
+next morning.
+
+Staging runs the production lifetime unless you override it:
+
+```bash
+STAGING_RESET_TOKEN_SECONDS=60 ./staging/start.sh   # a link that dies in a minute
+./staging/start.sh                                  # back to 30 minutes
+```
+
+`start.sh` warns on the way out while the override is in force. Three things to know:
+
+- **Zero, negative and over 24 hours are refused**, by the script and by the server, which will
+  not start on a bad value. A reset lifetime measured in days is almost always a units mistake,
+  and accepting one is silent — nothing looks wrong until a leaked link still works next week.
+- **Expiry and invalidation are separate.** The lifetime is one way a link dies; the other is
+  the security stamp, which rotates on any password change and is what makes a link single-use.
+  Shortening the lifetime does not affect that, and neither does lengthening it.
+- **Outstanding links from before this change do not work.** They were sealed under the shared
+  provider's data-protection purpose, and this one has its own
+  (`PasswordResetDataProtectorTokenProvider`) precisely so tokens cannot be carried between
+  providers. They answer like any other dead link; ask for a new one.
+
+Confirmed on this stack with `STAGING_RESET_TOKEN_SECONDS=60`: the link worked immediately and
+returned `Invalid or expired reset request.` after 70 seconds.
 
 ## Reading the mail
 

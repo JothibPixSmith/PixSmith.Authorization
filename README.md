@@ -260,6 +260,7 @@ Dependencies always point inward. The Domain has no external package references.
 - [ ] Set `RequireConfirmedEmail = true` and implement `IEmailService`
 - [ ] Configure a reverse proxy (nginx, Traefik) and set `OpenIddict__BlazorClient__BaseUri` to the public URL
 - [ ] Name that proxy as trusted (`ForwardedHeaders__KnownNetworks__0` / `TRUSTED_PROXY_NETWORK`) — the server refuses to start without it
+- [ ] Suppress the proxy's version banner: `server_tokens off;` on nginx (see [staging/nginx.conf](staging/nginx.conf)), or on any other proxy, whatever blanks a `Server` / `X-Powered-By` header that names a product **version** — that string maps straight onto the CVE list for that build
 - [ ] Review Identity password and lockout policy in `appsettings.json`
 
 ---

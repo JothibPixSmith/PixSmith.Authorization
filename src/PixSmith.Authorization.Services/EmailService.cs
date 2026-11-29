@@ -16,16 +16,41 @@ namespace PixSmith.Authorization.Services
 				""",
 				ct);
 
-		public Task SendPasswordResetAsync(string email, string resetLink, CancellationToken ct = default) =>
+		public Task SendPasswordResetAsync(string email, string resetLink, TimeSpan validFor, CancellationToken ct = default) =>
 			outbox.EnqueueAsync(
 				email,
 				"Reset your password",
 				$"""
 				<p>We received a request to reset your password. Click the link below to choose a new one.</p>
 				<p><a href="{WebUtility.HtmlEncode(resetLink)}">Reset password</a></p>
+				<p>This link works for {Describe(validFor)} and once only. After that, or after the
+				password changes by any other route, ask for a new one.</p>
 				<p>If you didn't request this, you can safely ignore this email — your password will not change.</p>
 				""",
 				ct);
+
+		/// <summary>
+		/// A duration in words, for a reader rather than a log. Kept here because the sender is
+		/// the only thing that needs it, and deliberately plain: "30 minutes", not "00:30:00".
+		/// </summary>
+		internal static string Describe(TimeSpan duration)
+		{
+			if (duration < TimeSpan.FromMinutes(1))
+				return Plural((int)Math.Ceiling(duration.TotalSeconds), "second");
+
+			if (duration < TimeSpan.FromHours(1))
+				return Plural((int)Math.Round(duration.TotalMinutes), "minute");
+
+			var hours = (int)duration.TotalHours;
+			var minutes = (int)Math.Round(duration.TotalMinutes) - (hours * 60);
+
+			return minutes == 0
+				? Plural(hours, "hour")
+				: $"{Plural(hours, "hour")} {Plural(minutes, "minute")}";
+
+			static string Plural(int count, string unit) =>
+				count == 1 ? $"1 {unit}" : $"{count} {unit}s";
+		}
 
 		public Task SendRegistrationAttemptNoticeAsync(string email, string signInLink, CancellationToken ct = default) =>
 			outbox.EnqueueAsync(

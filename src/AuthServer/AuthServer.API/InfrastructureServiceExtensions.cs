@@ -77,6 +77,21 @@ public static class InfrastructureServiceExtensions
 		var pwd = configuration.GetSection("Identity:Password");
 		var lockout = configuration.GetSection("Identity:Lockout");
 
+		// How long a reset link lasts. See PasswordResetTokenProviderOptions for why reset gets
+		// its own provider rather than DataProtectionTokenProviderOptions.TokenLifespan, which
+		// email confirmation shares and which may reasonably be longer.
+		//
+		// Bound from IConfiguration rather than read here, because `configuration` at this point
+		// is not necessarily the final one: a host can add sources after AddInfrastructure has
+		// run — WebApplicationFactory does exactly that, which is how the integration suite sets
+		// a one-second lifetime. Reading it here would silently ignore those. ReadLifetime
+		// throws on a bad value, and Program.cs resolves these options during startup so that
+		// throw lands at startup instead of on the first forgotten password.
+		services.AddOptions<PixSmith.Authorization.Services.Security.PasswordResetTokenProviderOptions>()
+			.Configure<IConfiguration>((options, config) => options.TokenLifespan =
+				PixSmith.Authorization.Services.Security
+					.PasswordResetTokenProviderOptions.ReadLifetime(config));
+
 		// The breached-password list, read once and held for the process. Checked by the
 		// validator registered on the Identity builder below, so it applies to registration,
 		// password change, reset and the admin seeder alike — see CommonPasswordValidator.
@@ -106,11 +121,22 @@ public static class InfrastructureServiceExtensions
 			options.Lockout.DefaultLockoutTimeSpan   = TimeSpan.FromMinutes(lockout.GetValue<int>("DefaultLockoutTimeSpanMinutes", 15));
 			options.User.RequireUniqueEmail          = true;
 			options.SignIn.RequireConfirmedEmail      = true;
+
+			// Routes GeneratePasswordResetTokenAsync and the matching ResetPasswordAsync to the
+			// provider registered below. Both existing callers — UserService.ForgotPasswordAsync
+			// and AdminService.ResetPasswordAsync — pick this up with no change of their own.
+			options.Tokens.PasswordResetTokenProvider = PixSmith.Authorization.Services.Security
+				.PasswordResetTokenProviderOptions.ProviderName;
 		})
 		.AddEntityFrameworkStores<ApplicationDbContext>()
 		.AddPasswordValidator<
 			PixSmith.Authorization.Services.Security.CommonPasswordValidator<IdentityUser<Guid>>>()
-		.AddDefaultTokenProviders();
+		.AddDefaultTokenProviders()
+		// After AddDefaultTokenProviders, which registers the shared DataProtectorTokenProvider
+		// that email confirmation and two-factor keep using.
+		.AddTokenProvider<PixSmith.Authorization.Services.Security.PasswordResetTokenProvider<
+			IdentityUser<Guid>>>(
+			PixSmith.Authorization.Services.Security.PasswordResetTokenProviderOptions.ProviderName);
 
 		// The application cookie is the shared SSO session. /connect/authorize challenges
 		// this scheme, so LoginPath must point at the server-rendered login page —
