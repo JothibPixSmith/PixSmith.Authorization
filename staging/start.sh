@@ -35,6 +35,26 @@ ok()   { printf '  \033[32m✓\033[0m %s\n' "$*"; }
 warn() { printf '  \033[33m!\033[0m %s\n' "$*"; }
 die()  { printf '  \033[31m✗ %s\033[0m\n' "$*" >&2; exit 1; }
 
+# Postgres and Mailpit are deliberately left alone when they are already up, so a bumped pin
+# or a rebuilt base reaches neither of them until the container is replaced -- a pin that says
+# one thing while the runtime does another. This says so rather than recreating either: the
+# database holds a volume somebody may be mid-test against, and Mailpit keeps captured mail
+# inside the container with no volume at all, so an automatic recreate would silently bin the
+# messages a flow was being checked through. Image *ids* are compared, not tags, so a floating
+# tag rebuilt underneath the same name is caught too.
+image_drift() {   # container, configured image, how to apply it
+    running="$($ENGINE inspect -f '{{.Image}}' "$1" 2>/dev/null || true)"
+    configured="$($ENGINE image inspect "$2" --format '{{.Id}}' 2>/dev/null || true)"
+    if [ -z "$configured" ]; then
+        # The pinned image is not on this machine at all, so whatever is running is not it.
+        # This is the case a bumped pin lands in first, and comparing ids would have skipped
+        # it for want of anything to compare against.
+        warn "$2 is not on this machine, so the running container is an older image -- $3 to pick it up"
+    elif [ -n "$running" ] && [ "$running" != "$configured" ]; then
+        warn "running a different image than $2 -- $3 to pick it up"
+    fi
+}
+
 # ── Configuration ────────────────────────────────────────────────────────────
 # Deliberately not read from .env: that file configures the debug stack, and sharing it
 # would let a debug-only setting leak into what is meant to look like production.
@@ -78,7 +98,7 @@ DIRECT_PORT="${STAGING_DIRECT_PORT:-8090}"
 # Skip it with STAGING_MAILPIT=false, which also leaves the SMTP settings alone so the server
 # keeps whatever appsettings.json configures.
 MAILPIT_CONTAINER=pixsmith-staging-mailpit
-MAILPIT_IMAGE=docker.io/axllent/mailpit:v1.34.0
+MAILPIT_IMAGE=docker.io/axllent/mailpit:v1.34.1
 MAILPIT_ENABLED="${STAGING_MAILPIT:-true}"
 MAILPIT_UI_PORT="${STAGING_MAILPIT_PORT:-8025}"
 MAILPIT_URL="http://127.0.0.1:${MAILPIT_UI_PORT}"
@@ -93,7 +113,21 @@ case "$MAILPIT_UI_PORT" in
 esac
 
 PROXY_CONTAINER=pixsmith-staging-proxy
-PROXY_IMAGE=docker.io/library/nginx:1.27-alpine
+# Pinned to an exact patch release on the **stable** branch, not a floating `1.30-alpine`.
+# This used to read `nginx:1.27-alpine`, which kept resolving and kept looking current while
+# the 1.27 branch was abandoned: nginx shipped no fixed 1.27.x for any 2026 advisory, so the
+# tag went on quietly serving 1.27.5 through 32 of the 37 CVEs published that year. A floating
+# minor tag only tracks fixes while its branch is alive, and says nothing when it stops being.
+#
+# Bumping this is the whole remediation for an nginx advisory; PROXY_MIN_VERSION below is
+# checked against the running binary so loosening the pin back onto a dead branch fails loudly.
+# Mainline (1.31.x) is equally patched if you want the newer branch.
+PROXY_IMAGE=docker.io/library/nginx:1.30.8-alpine
+PROXY_MIN_VERSION=1.30.8
+
+# Refresh the floating base images before building. Off (STAGING_PULL_BASE=false) skips the
+# registry round trip, for working offline or pinning a build to exactly what is local.
+PULL_BASE_IMAGES="${STAGING_PULL_BASE:-true}"   # see https://nginx.org/en/security_advisories.html
 HTTPS_PORT=8443   # fixed: nginx.conf listens on it and the issuer URL includes it
 
 BASE_URI="https://localhost:${HTTPS_PORT}"
@@ -298,19 +332,61 @@ else
     ok "created"
 fi
 
-# ── 3. PostgreSQL ────────────────────────────────────────────────────────────
+# ── 3. Base images ───────────────────────────────────────────────────────────
+# A floating tag only delivers a fix when something pulls it, and `$ENGINE build` reuses
+# whatever base layer is already on the machine for as long as it is there -- no expiry, no
+# notice. That is the mechanism, not the pin, that left the proxy on nginx 1.27.5 for 19
+# months. These bases are deliberately floating (`dotnet/*:10.0`, `postgres:17-alpine`),
+# because unlike nginx 1.27 their branches are maintained and the patch stream is the point.
+#
+# The list is read out of the Dockerfiles rather than repeated here, so a new FROM is covered
+# without anybody remembering this step. Multi-stage names (`FROM build AS publish`) are
+# dropped by requiring a registry path.
+#
+# A failed pull warns and carries on: being offline is not a reason to refuse to start, and
+# the local copy is what the build was going to use anyway.
+step "Base images"
+if [ "$PULL_BASE_IMAGES" = true ]; then
+    base_stale=0
+    for img in $(grep -ohE '^FROM[[:space:]]+[^[:space:]]+' \
+                     "$REPO_ROOT/Dockerfile" "$REPO_ROOT/docker/postgres/Dockerfile" \
+                 | awk '{print $2}' | grep '/' | sort -u); do
+        before="$($ENGINE image inspect "$img" --format '{{.Digest}}' 2>/dev/null || true)"
+        if ! $ENGINE pull -q "$img" >/dev/null 2>&1; then
+            warn "could not pull $img -- building on the local copy"
+            continue
+        fi
+        after="$($ENGINE image inspect "$img" --format '{{.Digest}}' 2>/dev/null || true)"
+        if [ -n "$before" ] && [ "$before" != "$after" ]; then
+            ok "$img updated"
+            base_stale=1
+        fi
+    done
+    [ "$base_stale" = 1 ] || ok "up to date"
+else
+    warn "not refreshed (STAGING_PULL_BASE=false) -- the build will reuse whatever is local"
+fi
+
+# ── 4. PostgreSQL ────────────────────────────────────────────────────────────
 # Not published to the host — production databases are not reachable from outside.
 
 step "PostgreSQL: $PG_CONTAINER"
 
-$ENGINE image inspect "$PG_IMAGE" >/dev/null 2>&1 \
-    || $ENGINE build ${BUILD_FORMAT[@]+"${BUILD_FORMAT[@]}"} \
-         -t "$PG_IMAGE" "$REPO_ROOT/docker/postgres" >/dev/null \
+# Rebuilt every run, not just when the tag is absent. It is a single COPY over the base
+# image, so this costs nothing when nothing changed -- and building only when the tag was
+# missing meant the local `pixsmith/postgres:17` outlived every fix to its base, which is the
+# same way the proxy pin rotted. Recreating the *container* is a separate matter: the running
+# one is left alone below, so a new image reaches the database at the next recreate.
+$ENGINE build ${BUILD_FORMAT[@]+"${BUILD_FORMAT[@]}"} \
+     -t "$PG_IMAGE" "$REPO_ROOT/docker/postgres" >/dev/null \
     || die "failed to build $PG_IMAGE"
 
 pg_state="$($ENGINE inspect -f '{{.State.Status}}' "$PG_CONTAINER" 2>/dev/null)" || pg_state=missing
 case "$pg_state" in
-    running) ok "already running" ;;
+    running)
+        ok "already running"
+        image_drift "$PG_CONTAINER" "$PG_IMAGE" "./staging/stop.sh --all && ./staging/start.sh"
+        ;;
     exited|created|paused) $ENGINE start "$PG_CONTAINER" >/dev/null; ok "restarted (was: $pg_state)" ;;
     missing)
         $ENGINE run -d --name "$PG_CONTAINER" \
@@ -337,7 +413,7 @@ printf '\n'
     || die "Postgres did not become healthy. Logs: $ENGINE logs $PG_CONTAINER"
 ok "healthy"
 
-# ── 4. Mailpit ───────────────────────────────────────────────────────────────
+# ── 5. Mailpit ───────────────────────────────────────────────────────────────
 # Before the server, so the first mail it tries to send has somewhere to go.
 
 if [ "$MAILPIT_ENABLED" = true ]; then
@@ -345,7 +421,11 @@ if [ "$MAILPIT_ENABLED" = true ]; then
 
     mp_state="$($ENGINE inspect -f '{{.State.Status}}' "$MAILPIT_CONTAINER" 2>/dev/null)" || mp_state=missing
     case "$mp_state" in
-        running) ok "already running" ;;
+        running)
+            ok "already running"
+            image_drift "$MAILPIT_CONTAINER" "$MAILPIT_IMAGE" \
+                "$ENGINE rm -f $MAILPIT_CONTAINER (discards captured mail), then re-run"
+            ;;
         exited|created|paused) $ENGINE start "$MAILPIT_CONTAINER" >/dev/null; ok "restarted (was: $mp_state)" ;;
         missing)
             $ENGINE image inspect "$MAILPIT_IMAGE" >/dev/null 2>&1 \
@@ -385,7 +465,7 @@ if [ "$MAILPIT_ENABLED" = true ]; then
     ok "API and web view at $MAILPIT_URL"
 fi
 
-# ── 5. Release image ─────────────────────────────────────────────────────────
+# ── 6. Release image ─────────────────────────────────────────────────────────
 
 step "Building $SERVER_IMAGE (target: runtime, Release)"
 $ENGINE build ${BUILD_FORMAT[@]+"${BUILD_FORMAT[@]}"} \
@@ -393,7 +473,7 @@ $ENGINE build ${BUILD_FORMAT[@]+"${BUILD_FORMAT[@]}"} \
     || die "image build failed. To see why: $ENGINE build --target runtime -t $SERVER_IMAGE ."
 ok "built"
 
-# ── 6. Auth server ───────────────────────────────────────────────────────────
+# ── 7. Auth server ───────────────────────────────────────────────────────────
 
 # The SMTP settings only point at Mailpit when Mailpit is running; otherwise the server keeps
 # whatever appsettings.json says, rather than being aimed at a host that does not exist.
@@ -445,7 +525,7 @@ $ENGINE run -d --name "$SERVER_CONTAINER" \
     "$SERVER_IMAGE" >/dev/null
 ok "started"
 
-# ── 7. Proxy ─────────────────────────────────────────────────────────────────
+# ── 8. Proxy ─────────────────────────────────────────────────────────────────
 
 step "TLS proxy: $PROXY_CONTAINER ($PROXY_IP)"
 $ENGINE rm -f "$PROXY_CONTAINER" >/dev/null 2>&1 || true
@@ -459,7 +539,7 @@ $ENGINE run -d --name "$PROXY_CONTAINER" \
     "$PROXY_IMAGE" >/dev/null
 ok "started"
 
-# ── 8. Ready ─────────────────────────────────────────────────────────────────
+# ── 9. Ready ─────────────────────────────────────────────────────────────────
 
 curl_tls() { curl -s --cacert "$SECRETS/tls.crt" "$@"; }
 
@@ -484,7 +564,7 @@ printf '\n'
 }
 ok "serving at $BASE_URI"
 
-# ── 9. The production behaviour actually holds ───────────────────────────────
+# ── 10. The production behaviour actually holds ───────────────────────────────
 # Each of these is a property Development deliberately relaxes. Checked here so a stack
 # that quietly fell back to development behaviour does not report itself as ready.
 
@@ -532,6 +612,46 @@ ok "proxy advertises no version ('${banner:-no Server header}')"
 nul="$(curl_tls -o /dev/null -w '%{http_code}' "$BASE_URI/.well-known/openid-configuration?probe=%00" || true)"
 [ "$nul" = 400 ] || die "a NUL byte in the query string returned $nul, not 400. NulByteGuard is not in the pipeline."
 ok "a NUL byte in the query string is refused with 400"
+
+# The proxy must be new enough to carry the published fixes. `server_tokens off;` means the
+# version is not on the wire, which is the point of it -- so this asks the binary. The check
+# is a floor and not an equality: a newer image is fine, an older one is the 1.27 situation
+# that made this check necessary. sort -V puts the floor first iff the running version is at
+# least the floor.
+proxy_version="$($ENGINE exec "$PROXY_CONTAINER" nginx -v 2>&1 | sed -n 's|^nginx version: nginx/||p')"
+[ -n "$proxy_version" ] || die "could not read the proxy's nginx version."
+if [ "$(printf '%s\n%s\n' "$PROXY_MIN_VERSION" "$proxy_version" | sort -V | head -1)" \
+     != "$PROXY_MIN_VERSION" ]; then
+    die "the proxy is nginx $proxy_version, older than the $PROXY_MIN_VERSION floor. Check https://nginx.org/en/security_advisories.html and raise PROXY_IMAGE -- note that a floating minor tag on an end-of-life branch resolves happily and receives nothing."
+fi
+ok "proxy is nginx $proxy_version (floor $PROXY_MIN_VERSION)"
+
+# CR-18. TLS 1.2 must offer nothing but forward-secret AEAD suites. Probed in both directions
+# on purpose: a proxy that is simply unreachable refuses the weak suite too, so the weak
+# refusal only means anything once a strong suite is known to connect. TLS 1.3 is not probed
+# — it ignores ssl_ciphers and has no weak suite to offer.
+# Prints the negotiated suite, or nothing if the server refused it. Two details here, both of
+# which killed this script with no message before they were handled: a refused suite prints
+# `Cipher is (NONE)` rather than nothing, and that line is dropped with sed and not `grep -v`,
+# which exits 1 when it filters every line away; and openssl exits non-zero on a refused
+# handshake, which is the expected outcome for most of these probes, so under
+# `set -euo pipefail` the pipeline needs the trailing `|| true`.
+tls_suite() {
+    openssl s_client -connect "127.0.0.1:$HTTPS_PORT" -tls1_2 -cipher "$1" </dev/null 2>&1 \
+        | sed -n 's/^New, .*Cipher is \(.*\)$/\1/p' | sed '/^(NONE)$/d' | head -1 || true
+}
+[ -n "$(tls_suite ECDHE-RSA-AES128-GCM-SHA256)" ] \
+    || die "the proxy would not negotiate ECDHE-RSA-AES128-GCM-SHA256 over TLS 1.2. ssl_ciphers in staging/nginx.conf has excluded every suite this certificate can use."
+ok "TLS 1.2 negotiates ECDHE-RSA-AES128-GCM-SHA256"
+
+# Static RSA: no forward secrecy, CBC with SHA-1. If the local openssl has dropped the suite
+# from its own build this passes without having asked the server anything — which the strong
+# probe above cannot paper over, but is the one gap here.
+for weak in AES128-SHA AES256-SHA AES128-SHA256 ECDHE-RSA-AES128-SHA; do
+    got="$(tls_suite "$weak")"
+    [ -z "$got" ] || die "the proxy accepted $weak over TLS 1.2. ssl_ciphers is missing from staging/nginx.conf, or has been widened."
+done
+ok "TLS 1.2 refuses static-RSA and CBC/SHA-1 suites"
 
 # ── Summary ──────────────────────────────────────────────────────────────────
 

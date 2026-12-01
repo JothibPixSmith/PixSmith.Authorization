@@ -37,6 +37,9 @@ once.
 - the image has no SDK or debugger
 - Swagger is not served
 - the proxy's `Server` header carries no version (`server_tokens off;` in [nginx.conf](nginx.conf))
+- the proxy's nginx is at or above the `PROXY_MIN_VERSION` floor in [start.sh](start.sh)
+- TLS 1.2 negotiates `ECDHE-RSA-AES128-GCM-SHA256` and refuses the static-RSA and CBC/SHA-1
+  suites nginx's default list would have allowed (`ssl_ciphers` in [nginx.conf](nginx.conf))
 - a NUL byte in the query string is refused with 400, not 500 — checked here because the integration suite runs on SQLite, which does not raise the Postgres error the finding was about
 
 ## Using it
@@ -156,6 +159,60 @@ STAGING_RESET_TOKEN_SECONDS=60 ./staging/start.sh   # a link that dies in a minu
 
 Confirmed on this stack with `STAGING_RESET_TOKEN_SECONDS=60`: the link worked immediately and
 returned `Invalid or expired reset request.` after 70 seconds.
+
+## Keeping the images patched
+
+Four images make up this stack. Two are pinned to an exact version, two float on a maintained
+branch, and the difference is deliberate:
+
+| Image | Pin | Why |
+|---|---|---|
+| nginx | `1.30.8-alpine`, exact | its minor branches get abandoned; see below |
+| Mailpit | `v1.34.1`, exact | upstream publishes no floating minor tag |
+| `postgres:17-alpine` | floating `17` | the 17 branch is maintained; 17.x is the patch stream |
+| `dotnet/aspnet:10.0`, `dotnet/sdk:10.0` | floating `10.0` | .NET 10 is LTS, supported to 2028-11-14 |
+
+**A floating tag only delivers a fix when something pulls it**, and a build reuses whatever base
+layer is already on the machine, with no expiry and no notice. So `start.sh` refreshes the bases
+before building — the list is read out of the `FROM` lines in the Dockerfiles, so adding one
+needs no change here. A failed pull warns and carries on, since being offline is not a reason to
+refuse to start:
+
+```bash
+STAGING_PULL_BASE=false ./staging/start.sh   # skip it: offline, or pin to exactly what is local
+```
+
+**Postgres and Mailpit are left running when they are already up**, so a bumped pin or a
+refreshed base reaches neither until the container is replaced. The script warns rather than
+doing it for you: the database has a volume somebody may be mid-test against, and Mailpit holds
+captured mail inside the container with no volume, so an automatic recreate would silently bin
+the messages a flow was being checked through. The warning names the command to apply it.
+
+### Why nginx is pinned exactly
+
+`PROXY_IMAGE` pins an **exact** patch release on the stable branch, and `PROXY_MIN_VERSION`
+records the floor `start.sh` checks against the running binary. Both move together when an
+advisory lands.
+
+It is an exact pin rather than `nginx:1.30-alpine` because of how the previous pin failed. It
+read `nginx:1.27-alpine`, which went on resolving and went on looking current after the 1.27
+branch was abandoned — nginx issued no fixed 1.27.x for any 2026 advisory, so the tag quietly
+served 1.27.5 while the affected ranges of 32 of that year's 37 CVEs grew around it, two of
+them HTTP/2 remote-code-execution bugs against a listener this stack has `http2 on`. A floating
+minor tag tracks fixes only while its branch lives, and nothing about it changes when that
+stops. An exact pin cannot drift, and the floor check means loosening it onto a dead branch
+fails the start rather than passing quietly.
+
+The version is checked by asking the binary, not by reading the `Server` header — the header
+carries no version, which is the point of `server_tokens off;`:
+
+```bash
+podman exec pixsmith-staging-proxy nginx -v
+```
+
+Compare against <https://nginx.org/en/security_advisories.html>, which lists the affected and
+fixed ranges per CVE. Mainline (`1.31.x`) carries the same fixes if you would rather track it;
+`start.sh` only enforces a floor, so a newer image passes.
 
 ## Reading the mail
 

@@ -200,6 +200,29 @@ no volume).
 
 ---
 
+## Keeping the images patched
+
+`start.sh` refreshes the floating base images before it builds, because a build otherwise
+reuses whatever base layer is already on the machine — for as long as it is there, with no
+expiry and no notice. The list comes from the `FROM` lines in the Dockerfiles, so adding one
+needs no change to the script, and a failed pull warns and carries on rather than blocking an
+offline run:
+
+```bash
+PULL_BASE_IMAGES=false ./debug/start.sh     # skip the registry round trip
+```
+
+`postgres:17-alpine` and `dotnet/*:10.0` float on purpose: both branches are maintained, and
+the patch stream is the point. Mailpit is pinned exactly (`v1.34.1`) because upstream publishes
+no floating minor tag.
+
+Postgres and Mailpit are left running when they are already up, so an F5 cycle does not bin the
+database or the captured mail — which means a bumped pin or a refreshed base does not reach
+them until the container is replaced. `start.sh` warns when it sees that rather than recreating
+anything, and names the command to apply it.
+
+---
+
 ## Gotchas
 
 **Plain HTTP.** The debug container serves HTTP on 8080. OpenIddict refuses

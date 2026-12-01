@@ -30,6 +30,21 @@ ok()   { printf '  \033[32m✓\033[0m %s\n' "$*"; }
 warn() { printf '  \033[33m!\033[0m %s\n' "$*"; }
 die()  { printf '  \033[31m✗ %s\033[0m\n' "$*" >&2; exit 1; }
 
+# Postgres and Mailpit are left alone when they are already up -- an F5 cycle must not bin the
+# database or the captured mail -- so a bumped pin or a rebuilt base reaches neither until the
+# container is replaced. This says so rather than doing it, for the same reason. Image ids are
+# compared, not tags, so a floating tag rebuilt under the same name is caught too. Kept in step
+# with the copy in staging/start.sh.
+image_drift() {   # container, configured image, how to apply it
+    running="$($ENGINE inspect -f '{{.Image}}' "$1" 2>/dev/null || true)"
+    configured="$($ENGINE image inspect "$2" --format '{{.Id}}' 2>/dev/null || true)"
+    if [ -z "$configured" ]; then
+        warn "$2 is not on this machine, so the running container is an older image -- $3 to pick it up"
+    elif [ -n "$running" ] && [ "$running" != "$configured" ]; then
+        warn "running a different image than $2 -- $3 to pick it up"
+    fi
+}
+
 # ── Configuration ────────────────────────────────────────────────────────────
 # Values come from .env when present so this matches what Compose would do.
 
@@ -88,7 +103,11 @@ AUTH_BASE_URI="${AUTH_BASE_URI:-http://localhost:${SERVER_HOST_PORT}}"
 #     Staging publishes no SMTP port, because nothing on the host sends mail there.
 MAILPIT_ENABLED="${MAILPIT_ENABLED:-true}"
 MAILPIT_CONTAINER="${MAILPIT_CONTAINER:-pixsmith-mailpit}"
-MAILPIT_IMAGE="${MAILPIT_IMAGE:-axllent/mailpit:v1.34.0}"
+MAILPIT_IMAGE="${MAILPIT_IMAGE:-axllent/mailpit:v1.34.1}"
+
+# Refresh the floating base images before building. PULL_BASE_IMAGES=false skips the registry
+# round trip, for working offline or pinning a build to exactly what is already local.
+PULL_BASE_IMAGES="${PULL_BASE_IMAGES:-true}"
 MAILPIT_HOST_PORT="${MAILPIT_HOST_PORT:-8026}"
 MAILPIT_SMTP_HOST_PORT="${MAILPIT_SMTP_HOST_PORT:-1025}"
 MAILPIT_URL="http://127.0.0.1:${MAILPIT_HOST_PORT}"
@@ -156,7 +175,36 @@ else
     ok "created"
 fi
 
-# ── 2. PostgreSQL ────────────────────────────────────────────────────────────
+# ── 2. Base images ───────────────────────────────────────────────────────────
+# A floating tag only delivers a fix when something pulls it, and `$ENGINE build` reuses
+# whatever base layer is already here for as long as it is here -- no expiry, no notice. That
+# mechanism, not the pin, is what left the staging proxy on a 19-month-old nginx. The list is
+# read out of the Dockerfiles so a new FROM needs no change here; stage names from multi-stage
+# builds (`FROM build AS publish`) are dropped by requiring a registry path. A failed pull
+# warns and carries on, because being offline is not a reason to refuse to start.
+step "Base images"
+if [ "$PULL_BASE_IMAGES" = true ]; then
+    base_stale=0
+    for img in $(grep -ohE '^FROM[[:space:]]+[^[:space:]]+' \
+                     "$REPO_ROOT/Dockerfile" "$REPO_ROOT/docker/postgres/Dockerfile" \
+                 | awk '{print $2}' | grep '/' | sort -u); do
+        before="$($ENGINE image inspect "$img" --format '{{.Digest}}' 2>/dev/null || true)"
+        if ! $ENGINE pull -q "$img" >/dev/null 2>&1; then
+            warn "could not pull $img -- building on the local copy"
+            continue
+        fi
+        after="$($ENGINE image inspect "$img" --format '{{.Digest}}' 2>/dev/null || true)"
+        if [ -n "$before" ] && [ "$before" != "$after" ]; then
+            ok "$img updated"
+            base_stale=1
+        fi
+    done
+    [ "$base_stale" = 1 ] || ok "up to date"
+else
+    warn "not refreshed (PULL_BASE_IMAGES=false) -- the build will reuse whatever is local"
+fi
+
+# ── 3. PostgreSQL ────────────────────────────────────────────────────────────
 
 step "PostgreSQL: $PG_CONTAINER"
 
@@ -165,18 +213,19 @@ pg_state="$($ENGINE inspect -f '{{.State.Status}}' "$PG_CONTAINER" 2>/dev/null)"
 case "$pg_state" in
     running)
         ok "already running"
+        image_drift "$PG_CONTAINER" "$PG_IMAGE" "./debug/stop.sh --all && ./debug/start.sh"
         ;;
     exited|created|paused)
         $ENGINE start "$PG_CONTAINER" >/dev/null
         ok "restarted (was: $pg_state)"
         ;;
     missing)
-        if ! $ENGINE image inspect "$PG_IMAGE" >/dev/null 2>&1; then
-            warn "image $PG_IMAGE not found — building it"
-            $ENGINE build ${BUILD_FORMAT[@]+"${BUILD_FORMAT[@]}"} \
-                -t "$PG_IMAGE" "$REPO_ROOT/docker/postgres" >/dev/null \
-                || die "failed to build $PG_IMAGE"
-        fi
+        # Built every time a container is created, rather than only when the tag is absent:
+        # it is one COPY over the base image, so it costs nothing when nothing changed, and
+        # reusing an old local copy is how a fixed base never reaches the new container.
+        $ENGINE build ${BUILD_FORMAT[@]+"${BUILD_FORMAT[@]}"} \
+            -t "$PG_IMAGE" "$REPO_ROOT/docker/postgres" >/dev/null \
+            || die "failed to build $PG_IMAGE"
 
         [ -n "$APP_DB_PASSWORD" ] || die \
             "APP_DB_PASSWORD is not set and no Postgres container exists yet.
@@ -219,7 +268,7 @@ printf '\n'
     || die "Postgres did not become healthy within ${READY_TIMEOUT}s. Logs: $ENGINE logs $PG_CONTAINER"
 ok "healthy"
 
-# ── 3. Mailpit ───────────────────────────────────────────────────────────────
+# ── 4. Mailpit ───────────────────────────────────────────────────────────────
 # Before the server, so the first mail it tries to send has somewhere to go.
 
 if [ "$MAILPIT_ENABLED" = true ]; then
@@ -230,6 +279,8 @@ if [ "$MAILPIT_ENABLED" = true ]; then
     case "$mp_state" in
         running)
             ok "already running"
+            image_drift "$MAILPIT_CONTAINER" "$MAILPIT_IMAGE" \
+                "$ENGINE rm -f $MAILPIT_CONTAINER (discards captured mail), then re-run"
             ;;
         exited|created|paused)
             $ENGINE start "$MAILPIT_CONTAINER" >/dev/null
@@ -268,7 +319,7 @@ if [ "$MAILPIT_ENABLED" = true ]; then
     ok "web view and API at $MAILPIT_URL"
 fi
 
-# ── 4. Credentials actually work ─────────────────────────────────────────────
+# ── 5. Credentials actually work ─────────────────────────────────────────────
 # Checked here so a password mismatch reads as a password mismatch, rather than
 # as an EF Core migration stack trace 30 seconds later.
 
@@ -288,7 +339,7 @@ else
 fi
 
 
-# ── 5. Provisioning keys (development only) ──────────────────────────────────
+# ── 6. Provisioning keys (development only) ──────────────────────────────────
 #
 # Tenant provisioning requires a quorum of offline signatures and fails closed when
 # none are enrolled, so without keys the debug stack cannot create a tenancy at all.
@@ -335,7 +386,7 @@ PROVISIONING_ENV+=(-e "TenantProvisioning__RequiredSignatures=${PROVISIONING_REQ
 
 ok "${#DEV_KEY_IDS[@]} keys enrolled, ${PROVISIONING_REQUIRED_SIGNATURES:-2} signatures required"
 
-# ── 6. Debug image ───────────────────────────────────────────────────────────
+# ── 7. Debug image ───────────────────────────────────────────────────────────
 
 step "Building $SERVER_IMAGE (target: debug)"
 $ENGINE build ${BUILD_FORMAT[@]+"${BUILD_FORMAT[@]}"} \
@@ -345,7 +396,7 @@ $ENGINE build ${BUILD_FORMAT[@]+"${BUILD_FORMAT[@]}"} \
     "$REPO_ROOT" >/dev/null || die "debug image build failed. Re-run without >/dev/null to see why."
 ok "built"
 
-# ── 7. Auth server ───────────────────────────────────────────────────────────
+# ── 8. Auth server ───────────────────────────────────────────────────────────
 
 # Only point the server at Mailpit when Mailpit is running; otherwise it keeps whatever
 # appsettings.json says, rather than being aimed at a host that is not there. No TLS and no
@@ -415,7 +466,7 @@ ok "serving at http://localhost:${SERVER_HOST_PORT}"
 
 # ── Ready ────────────────────────────────────────────────────────────────────
 
-# ── 8. The debugger's assumptions actually hold ──────────────────────────────
+# ── 9. The debugger's assumptions actually hold ──────────────────────────────
 #
 # .vscode/launch.json attaches to PID 1 with no process picker. That is only safe
 # because the image uses an exec-form ENTRYPOINT, so dotnet is PID 1 directly.

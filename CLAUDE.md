@@ -178,6 +178,77 @@ overrides are not optional — without them every `Dictionary<string, …>` requ
 `NotSupportedException` the moment the converter is registered. A `%00` in the *path* never
 reaches any of this: nginx and Kestrel both refuse it in the request line.
 
+**A pin is not a patch level: something has to pull, and something has to recreate.** Both
+start scripts refresh the base images before building (step 2/3, "Base images"), because
+`build` reuses whatever base layer is already on the machine for as long as it is there — no
+expiry, no notice. That mechanism, not the pin, is what let the proxy serve a 19-month-old
+nginx. The image list is scraped from the `FROM` lines of `Dockerfile` and
+`docker/postgres/Dockerfile` rather than repeated in the scripts, so a new base is covered
+without anybody remembering the step; stage names from multi-stage builds are dropped by
+requiring a registry path in the reference. A failed pull warns and continues, since being
+offline is not a reason to refuse to start (`STAGING_PULL_BASE` / `PULL_BASE_IMAGES` opt out).
+`pixsmith/postgres:17` is now rebuilt every run too — it is one `COPY` over the base, so it
+costs nothing, and building it only when the tag was absent meant the local image outlived
+every fix to its base.
+
+The second half is recreation. Postgres and Mailpit are deliberately left alone when already
+running, so a bumped pin reaches neither until the container is replaced; `image_drift` warns
+instead of recreating, because the database has a volume somebody may be mid-test against and
+Mailpit holds captured mail inside the container with no volume at all. It compares image
+**ids**, not tags, so a floating tag rebuilt under the same name is caught — and it treats "the
+pinned image is not on this machine" as drift, which is the case a freshly bumped pin lands in
+first and the one an id comparison alone silently skips.
+
+Which images float is a judgement about the branch, not a style: `postgres:17-alpine` and
+`dotnet/*:10.0` float because those branches are maintained and the patch stream is the point
+(.NET 10 is LTS to 2028-11-14; note .NET 9 went end-of-life 2026-11-10). nginx and Mailpit are
+pinned exactly — nginx for the reason below, Mailpit because upstream publishes no floating
+minor tag.
+
+**The proxy image is pinned to an exact patch release, and a floating minor tag is why.**
+`PROXY_IMAGE` in `staging/start.sh` was `nginx:1.27-alpine`. That tag kept resolving and kept
+looking current long after the 1.27 branch was abandoned: nginx issued no fixed 1.27.x for any
+2026 advisory, so it served 1.27.5 while the affected ranges of 32 of that year's 37 CVEs closed
+over it — among them `CVE-2026-123007` and `CVE-2026-123633`, HTTP/2 memory-corruption and
+use-after-free bugs giving remote code execution as the worker, against a listener this config
+has `http2 on`. A floating minor tag tracks fixes only while its branch is maintained, and
+nothing about the tag changes when that ends, which is the failure this pin now avoids.
+`PROXY_MIN_VERSION` is the floor `start.sh` checks against the running binary — a floor, not an
+equality, so a newer image passes — and it asks `nginx -v` rather than reading the `Server`
+header, which by design carries no version. Both constants move together when an advisory lands;
+the fix for an nginx CVE here is the bump and nothing else. The upgrade to 1.30.8 also carried
+OpenSSL from 3.3.3 to 3.5.9.
+
+Nothing in `nginx.conf` was changed for those CVEs, and the HTTP/2 advisories' stated workaround
+— turning HTTP/2 off — was deliberately not taken: it costs every client the protocol to work
+around a bug the patched build does not have. Of the 2026 advisories only a handful could touch
+this configuration at all, since it configures no `resolver`, no `alias`/`try_files`, no
+`rewrite`, no `charset`, and none of the mail, stream, HTTP/3, dav, mp4, ssi or slice modules.
+That is a reason the exposure was narrower than 32 CVEs, not a reason the version did not
+matter.
+
+**The proxy's TLS 1.2 suites are Mozilla's intermediate list.** nginx's default is OpenSSL's,
+which accepted `AES128-SHA`, `AES256-SHA` and `AES128-SHA256` — static RSA, so no forward
+secrecy at all: one recovered server key decrypts every session anyone has ever captured — plus
+the ECDHE CBC/SHA-1 suites. `ssl_ciphers` in `staging/nginx.conf` leaves six AEAD suites, all
+forward-secret. TLS 1.3 ignores the directive and negotiates from its own already-AEAD-only set,
+so this governs 1.2 alone, and `ssl_prefer_server_ciphers` stays at nginx's default (off):
+with no weak suite left there is no weak choice for a client to prefer, and letting it choose
+is what lets a device without AES hardware pick ChaCha20. The ECDSA halves of the list are inert
+against staging's RSA certificate and are kept so a production proxy fronting an ECDSA
+certificate needs no second list. `staging/start.sh` probes both directions — a strong suite
+must negotiate and four weak ones must not — because a proxy that is merely unreachable refuses
+the weak suites too. Two bash details in that check, each of which killed the script silently:
+a refused suite prints `Cipher is (NONE)` rather than nothing, and `openssl s_client` exits
+non-zero on a refused handshake, which under `set -euo pipefail` needs a `|| true`. The
+production proxy owes the same line; it is on the deployment checklist in `README.md`.
+
+Note that editing `staging/nginx.conf` with anything that replaces the file rather than
+truncating it — `sed -i`, most editors' atomic save — detaches the running proxy from it, since
+the config is bind-mounted as a single file and the container holds the old inode. `nginx -s
+reload` then reloads the old contents and nothing appears to have changed. Re-run
+`staging/start.sh`, which recreates the container.
+
 **Neither proxy nor app announces its version.** `server_tokens off;` in `staging/nginx.conf`
 turns `Server: nginx/1.27.5` into `Server: nginx`, on the proxy's own error pages as well as in
 the header — that version string maps straight onto the CVE list for the exact build. Dropping

@@ -51,7 +51,7 @@ services:
   # MAILPIT_ENABLED in .env is read by ./debug/start.sh, not by Compose, which has
   # no conditionals. To leave it out of a Compose run: --scale mailpit=0
   mailpit:
-    image: axllent/mailpit:v1.34.0
+    image: axllent/mailpit:v1.34.1
     container_name: pixsmith-mailpit
     ports:
       - "127.0.0.1:${MAILPIT_SMTP_HOST_PORT:-1025}:1025"
