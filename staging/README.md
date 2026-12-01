@@ -188,6 +188,55 @@ holding one — fine here, and **not** a model for production, where application
 `kid` and need the old and new published side by side for a rollover. The server cannot do that
 yet; see [../INTEGRATION.md](../INTEGRATION.md).
 
+## Rehearsing a signing-key rollover
+
+Replacing the signing key in production is the change most likely to break integrated
+applications, so it is worth doing once here first.
+
+```bash
+STAGING_SIGNING_ROLLOVER=1 ./staging/start.sh           # rotate now: the new key signs at once
+STAGING_SIGNING_ROLLOVER=prepublish ./staging/start.sh  # new certificate dated one day ahead
+./staging/start.sh                                      # undo: stop publishing the retiring key
+```
+
+Either variant moves the existing `signing.pfx` aside to `signing-previous.pfx`, generates a
+fresh 3072-bit `signing.pfx`, and mounts the old file as
+`OpenIddict:Certificates:SigningRetiring`, so both keys appear in the JWKS and tokens signed by
+the outgoing key keep validating.
+
+It rotates **once**. A second run with the variable still set says "rollover already done" and
+only keeps publishing the retiring key — otherwise it would retire the key it just promoted and
+discard the original, which is the one habit a rehearsal must not teach.
+
+To undo, run without the variable. `signing-previous.pfx` stays on disk and simply stops being
+mounted, so the retiring key leaves the JWKS and the file is still there if you are not
+finished.
+
+**What `prepublish` shows.** The new certificate's `NotBefore` is one day ahead, so it is
+published but does not sign; the previous key goes on signing until the stack is restarted
+after that date. That is the gentle rollover of
+[../INTEGRATION.md](../INTEGRATION.md#the-gentler-rollover-publish-the-new-key-before-it-signs),
+and the restart is a real step rather than a formality: OpenIddict settles the key order once at
+startup and never revisits it, so a key becoming valid while the process runs changes nothing.
+
+Confirmed on this stack. Immediate rotation — both keys published, the new one signing:
+
+```
+JWKS:              FECA9074... (3072), 97CB641B... (3072)
+token signed with: FECA9074...        ← the new key
+```
+
+Pre-published — both keys published, the new one silent until its date:
+
+```
+JWKS:              FECA9074... (valid), 7ACDB1BA... (not valid until tomorrow)
+token signed with: FECA9074...        ← still the previous key
+```
+
+And after a plain run, one key in the JWKS with the file kept on disk.
+
+Note `./staging/stop.sh --purge` deletes the secrets directory, rehearsal files included.
+
 ## Keeping the images patched
 
 Four images make up this stack. Two are pinned to an exact version, two float on a maintained

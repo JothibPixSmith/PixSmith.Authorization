@@ -497,6 +497,48 @@ Three things had to be fixed before an external app could integrate at all:
   upgrade that changed the comparer would otherwise silently re-point a deployment
   mid-rollover at the key it was withdrawing, with nothing failing and no symptom but a `kid`
   nobody was watching.
+
+### The gentler rollover: publish the new key before it signs
+
+  A client that refreshes the JWKS on a timer, rather than on an unknown `kid`, will not have
+  the new key the instant it starts signing. Dating the new certificate a few days ahead
+  closes that window: it is published immediately and starts signing later, so by the time it
+  does, every such client has already picked it up.
+
+  1. **Issue the new certificate with a start date a few days ahead.** `-not_before` needs
+     OpenSSL 3.4 or newer, and `-days` counts from it:
+
+     ```bash
+     openssl req -x509 -newkey rsa:3072 -nodes \
+       -not_before 20261208000000Z -days 825 \
+       -keyout k.pem -out c.pem -subj "/CN=PixSmith Authorization Signing" \
+       -addext "keyUsage=critical,digitalSignature"
+     ```
+
+     Give it a **later expiry than the certificate it replaces**, or it will never take over.
+
+  2. **Deploy it in `Signing`, with the current certificate in `SigningRetiring`.** Both are
+     published; the current key goes on signing. The startup log labels the new one:
+
+     ```
+     Token signing key [signs]: RS256, 3072 bits, kid 1D6E2E72..., expires 2029-03-05.
+     Token signing key [published, not valid until 2026-12-08]: RS256, 3072 bits, kid 7ACDB1BA..., expires 2029-03-05.
+     ```
+
+  3. **Restart after the start date to switch over.** This step is required, and the label
+     above is the reminder. OpenIddict sorts its signing credentials once, in a
+     `PostConfigure`, against a clock read at that moment, and `IOptions` caches the result —
+     so a certificate becoming valid *while the process runs* changes nothing. The switch
+     happens at the first restart after the start date, not at the start date.
+     `OpenIddictSigningKeyOrderTests` asserts both halves: that a key becoming valid
+     mid-process does not take over, and that a restart past the date does.
+
+  4. **Remove the retiring certificate once the longest token lifetime has passed** — the
+     refresh-token window, not the access-token hour, if tokens from the old key may still be
+     redeemed. Drop the `SigningRetiring` entry and restart; the key leaves the JWKS.
+
+  `staging/start.sh` rehearses the whole thing end to end — see
+  [staging/README.md](staging/README.md#rehearsing-a-signing-key-rollover).
 - **Name the reverse proxy.** `X-Forwarded-Proto` decides whether a request counts as HTTPS,
   so it is honoured only from configured proxies; outside Development and Testing the server
   **refuses to start** without one:

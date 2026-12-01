@@ -48,13 +48,21 @@ public sealed class OpenIddictSigningKeyOrderTests
     /// Expiry of the certificate in the SigningRetiring slot, or null to configure no retiring
     /// certificate at all.
     /// </param>
+    /// <param name="currentValidFrom">
+    /// NotBefore of the certificate in the Signing slot, relative to now. Negative is the
+    /// ordinary case; a positive offset is the pre-published certificate of a gentle rollover,
+    /// which OpenIddict demotes until it is valid.
+    /// </param>
     private static SecurityWebApplicationFactory Factory(
         out string currentKid,
         out string? retiringKid,
         int currentExpiresInDays = 200,
-        int? retiringExpiresInDays = 2000)
+        int? retiringExpiresInDays = 2000,
+        TimeSpan? currentValidFrom = null)
     {
-        var current = SelfSigned("Current Signing", currentExpiresInDays, X509KeyUsageFlags.DigitalSignature);
+        var current = SelfSigned(
+            "Current Signing", currentExpiresInDays, X509KeyUsageFlags.DigitalSignature,
+            currentValidFrom ?? TimeSpan.FromDays(-1));
         var encryption = SelfSigned("Encryption", 2000, X509KeyUsageFlags.KeyEncipherment);
 
         currentKid = Thumbprint(current);
@@ -82,14 +90,16 @@ public sealed class OpenIddictSigningKeyOrderTests
         return new SecurityWebApplicationFactory(settings);
     }
 
-    private static X509Certificate2 SelfSigned(string cn, int expiresInDays, X509KeyUsageFlags usage)
+    private static X509Certificate2 SelfSigned(
+        string cn, int expiresInDays, X509KeyUsageFlags usage, TimeSpan? validFrom = null)
     {
         using var key = RSA.Create(3072);
         var request = new CertificateRequest(
             $"CN=PixSmith Test {cn}", key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
         request.CertificateExtensions.Add(new X509KeyUsageExtension(usage, critical: true));
 
-        return request.CreateSelfSigned(Now.AddDays(-1), Now.AddDays(expiresInDays));
+        return request.CreateSelfSigned(
+            Now.Add(validFrom ?? TimeSpan.FromDays(-1)), Now.AddDays(expiresInDays));
     }
 
     private static string Pkcs12(X509Certificate2 certificate) =>
@@ -194,6 +204,113 @@ public sealed class OpenIddictSigningKeyOrderTests
         // the ordering changes or the signing selection stops using the first credential.
         header.GetProperty("kid").GetString().Should().Be(credentials[0].Key.KeyId);
         header.GetProperty("kid").GetString().Should().Be(retiringKid);
+    }
+
+    [Fact]
+    public async Task A_not_yet_valid_certificate_is_published_but_does_not_sign()
+    {
+        // The pre-publish step of a gentle rollover: the new certificate is deployed in the
+        // Signing slot with a start date in the future, and given the furthest expiry so that
+        // nothing but its NotBefore keeps it from signing.
+        using var factory = Factory(out var currentKid, out var retiringKid,
+            currentExpiresInDays: 3000, retiringExpiresInDays: 2000,
+            currentValidFrom: TimeSpan.FromDays(3));
+
+        var credentials = SigningCredentials(factory);
+        var client = factory.CreateApiClient();
+
+        credentials[0].Key.KeyId.Should().Be(
+            retiringKid,
+            "OpenIddict demotes a certificate whose NotBefore has not passed, so the outgoing " +
+            "key goes on signing even though the new one has the furthest expiry");
+        credentials[1].Key.KeyId.Should().Be(currentKid);
+
+        // Published regardless, which is the whole point of pre-publishing: a client that
+        // refreshes the JWKS on a timer already holds the new key before anything signs with it.
+        var jwks = await client.GetFromJsonAsync<JsonElement>("/.well-known/jwks");
+        jwks.GetProperty("keys").EnumerateArray()
+            .Select(k => k.GetProperty("kid").GetString())
+            .Should().BeEquivalentTo([retiringKid, currentKid]);
+
+        var token = await factory.GetUserTokenAsync(
+            "blazor-client", SecurityWebApplicationFactory.AdminEmail, "openid api");
+        JsonSerializer.Deserialize<JsonElement>(Base64UrlEncoder.Decode(token.Split('.')[0]))
+            .GetProperty("kid").GetString()
+            .Should().Be(retiringKid, "a real token must come from the key that actually signs");
+    }
+
+    /// <summary>
+    /// A clock the test moves. OpenIddict resolves <c>TimeProvider</c> from the container
+    /// (<c>options.TimeProvider ??= _provider.GetService&lt;TimeProvider&gt;()</c>) and the
+    /// signing-credential sort reads it, so this is what makes the question below answerable
+    /// without waiting for a real start date to pass.
+    /// </summary>
+    private sealed class MovableClock(DateTimeOffset start) : TimeProvider
+    {
+        private DateTimeOffset _now = start;
+
+        public override DateTimeOffset GetUtcNow() => _now;
+
+        public void Advance(TimeSpan by) => _now = _now.Add(by);
+    }
+
+    [Fact]
+    public void The_order_is_settled_at_startup_and_not_rechecked_while_running()
+    {
+        // CR-21's question, settled against a clock the test controls rather than by waiting.
+        // The certificate in the Signing slot has the furthest expiry — so it would win on
+        // every other criterion — and a NotBefore three days out, so only its validity date
+        // keeps it from signing.
+        var clock = new MovableClock(DateTimeOffset.UtcNow);
+
+        using var factory = Factory(out var currentKid, out var retiringKid,
+            currentExpiresInDays: 3000, retiringExpiresInDays: 2000,
+            currentValidFrom: TimeSpan.FromDays(3));
+
+        using var host = factory.WithWebHostBuilder(builder =>
+            builder.ConfigureServices(services => services.AddSingleton<TimeProvider>(clock)));
+
+        var options = host.Services.GetRequiredService<IOptions<OpenIddictServerOptions>>();
+
+        options.Value.SigningCredentials[0].Key.KeyId.Should().Be(
+            retiringKid, "the new certificate is not valid yet, so OpenIddict demotes it");
+
+        // Past the new certificate's start date. Nothing about the sort is recomputed: it runs
+        // in a PostConfigure against a `now` captured once, and IOptions caches the result.
+        clock.Advance(TimeSpan.FromDays(4));
+
+        options.Value.SigningCredentials[0].Key.KeyId.Should().Be(
+            retiringKid,
+            "the ordering is settled when the options are first built and never revisited, so " +
+            "a certificate becoming valid mid-process does not take over until a restart. If " +
+            "this fails, OpenIddict now re-evaluates the dates and the rollover guidance in " +
+            "INTEGRATION.md no longer needs its restart step.");
+
+        options.Value.SigningCredentials[1].Key.KeyId.Should().Be(currentKid);
+    }
+
+    [Fact]
+    public void A_restart_after_the_start_date_switches_to_the_new_key()
+    {
+        // The other half of the same question, and what makes the restart step in
+        // INTEGRATION.md true rather than superstition: the identical pair of certificates,
+        // with the host started at a time past the new one's NotBefore, puts the new key
+        // first. Nothing changes about the configuration — only when the process started.
+        using var factory = Factory(out var currentKid, out var retiringKid,
+            currentExpiresInDays: 3000, retiringExpiresInDays: 2000,
+            currentValidFrom: TimeSpan.FromDays(3));
+
+        using var host = factory.WithWebHostBuilder(builder =>
+            builder.ConfigureServices(services => services.AddSingleton<TimeProvider>(
+                new MovableClock(DateTimeOffset.UtcNow.AddDays(4)))));
+
+        var credentials = host.Services
+            .GetRequiredService<IOptions<OpenIddictServerOptions>>().Value.SigningCredentials;
+
+        credentials[0].Key.KeyId.Should().Be(
+            currentKid, "started after the start date, the new certificate is valid and has " +
+                        "the furthest expiry, so it now signs");
+        credentials[1].Key.KeyId.Should().Be(retiringKid);
     }
 
     [Fact]

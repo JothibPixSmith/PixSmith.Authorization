@@ -126,9 +126,19 @@ using (var scope = app.Services.CreateScope())
 		var credential = serverOptions.SigningCredentials[i];
 		var notAfter = (credential.Key as X509SecurityKey)?.Certificate.NotAfter;
 
+		// A key whose NotBefore has not passed is labelled as such, because it is the one case
+		// where the list order is not the whole story: OpenIddict demotes it today and will
+		// promote it once it is valid, but only at the next restart, since the sort is a
+		// one-shot PostConfigure. Seeing this line is the reminder that a restart is the
+		// switchover step of a pre-published rollover.
+		var notBefore = (credential.Key as X509SecurityKey)?.Certificate.NotBefore;
+		var role = notBefore > DateTime.Now
+			? $"published, not valid until {notBefore:yyyy-MM-dd}"
+			: i == 0 ? "signs" : "published for verification only";
+
 		app.Logger.LogInformation(
 			"Token signing key [{Role}]: {Algorithm}, {KeySize} bits, kid {Kid}, expires {NotAfter}.",
-			i == 0 ? "signs" : "published for verification only",
+			role,
 			credential.Algorithm,
 			credential.Key.KeySize,
 			credential.Key.KeyId ?? "none",

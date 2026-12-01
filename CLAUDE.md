@@ -219,6 +219,27 @@ holds the *nearer* expiry there, so a passing test proves expiry decides rather 
 An OpenIddict upgrade that changed the comparer would otherwise re-point a deployment
 mid-rollover at the key it was withdrawing, silently.
 
+**The key order is settled at startup and never revisited, which is what makes the gentle
+rollover need a restart.** A certificate dated ahead with `-not_before` is published
+immediately and demoted until it is valid, so clients that refresh the JWKS on a timer hold it
+well before anything signs with it — the point of pre-publishing. But OpenIddict's sort runs in
+a `PostConfigure` against a clock read once, and `IOptions` caches the result, so a key becoming
+valid *while the process runs* changes nothing: the switch happens at the first restart after
+the start date, not at the date. Both halves are asserted with an injected `TimeProvider`
+(OpenIddict takes its clock from the container, `options.TimeProvider ??=
+_provider.GetService<TimeProvider>()`), which is what makes the question answerable without
+waiting days — advancing that clock past the start date leaves the order unchanged, while a host
+started past it puts the new key first. `Program.cs` labels such a key `[published, not valid
+until yyyy-MM-dd]`, which is also the only visible reminder that the restart is still owed.
+
+`STAGING_SIGNING_ROLLOVER=1|prepublish` rehearses it on staging: `signing.pfx` moves to
+`signing-previous.pfx`, a fresh 3072-bit key is generated, and the old file is mounted as the
+retiring one. It rotates only once, keyed on `signing-previous.pfx` already existing — a second
+run would otherwise retire the key it just promoted and discard the original. Running without
+the variable is the undo: the file stays on disk and stops being mounted. Note the script always
+generates with `-days 825`, so the new certificate always outlives the old one and the ordering
+comes out the intended way round; a hand-rolled certificate with a nearer expiry would not.
+
 **A pin is not a patch level: something has to pull, and something has to recreate.** Both
 start scripts refresh the base images before building (step 2/3, "Base images"), because
 `build` reuses whatever base layer is already on the machine for as long as it is there — no

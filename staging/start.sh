@@ -293,6 +293,72 @@ token_cert() {
 token_cert signing    digitalSignature "PixSmith Authorization Staging Signing"
 token_cert encryption keyEncipherment  "PixSmith Authorization Staging Encryption"
 
+# ── Signing-key rollover rehearsal ───────────────────────────────────────────
+# STAGING_SIGNING_ROLLOVER=1           rotate now: the new key signs immediately
+# STAGING_SIGNING_ROLLOVER=prepublish  rotate with the new certificate dated one day ahead,
+#                                      so it is published but does not sign until a restart
+#                                      after that date -- the gentle rollover of INTEGRATION.md
+#
+# What it does once, and only once: moves the existing signing.pfx aside to
+# signing-previous.pfx, generates a fresh 3072-bit signing.pfx, and mounts the old file as
+# OpenIddict:Certificates:SigningRetiring so both keys appear in the JWKS.
+#
+# "Only once" is keyed on signing-previous.pfx already existing: a second run with the
+# variable still set would otherwise retire the key it just promoted and throw away the
+# original, which is the one thing a rehearsal must not teach you to do.
+#
+# To undo, run without the variable. signing-previous.pfx is deliberately left on disk and
+# simply stops being mounted, so the retiring key disappears from the JWKS and the file is
+# still there if the rehearsal is not finished.
+ROLLOVER="${STAGING_SIGNING_ROLLOVER:-}"
+RETIRING_MOUNT=()
+RETIRING_ENV=()
+PREVIOUS_PFX="$SECRETS/signing-previous.pfx"
+
+case "$ROLLOVER" in
+    ""|1|prepublish) ;;
+    *) die "STAGING_SIGNING_ROLLOVER is '$ROLLOVER'. Use 1 to rotate now, or prepublish to date the new certificate one day ahead." ;;
+esac
+
+if [ -n "$ROLLOVER" ]; then
+    if [ ! -s "$PREVIOUS_PFX" ]; then
+        [ -s "$SECRETS/signing.pfx" ] || die "there is no signing.pfx to roll over from. Start the stack once first."
+
+        mv "$SECRETS/signing.pfx" "$PREVIOUS_PFX"
+
+        if [ "$ROLLOVER" = prepublish ]; then
+            # -not_before needs OpenSSL 3.4 or newer; -days is relative to it.
+            openssl req -help 2>&1 | grep -q -- '-not_before' \
+                || die "this openssl has no -not_before, so it cannot date a certificate ahead. Use STAGING_SIGNING_ROLLOVER=1, or upgrade to OpenSSL 3.4+."
+            NOT_BEFORE="$(date -u -d '+1 day' +%Y%m%d%H%M%SZ)"
+            openssl req -x509 -newkey rsa:3072 -nodes -not_before "$NOT_BEFORE" -days 825 \
+                -keyout "$SECRETS/signing.key.pem" -out "$SECRETS/signing.crt.pem" \
+                -subj "/CN=PixSmith Authorization Staging Signing (rolled $(date -u +%Y-%m-%d))" \
+                -addext "keyUsage=critical,digitalSignature" 2>/dev/null \
+                || die "could not generate the pre-published signing certificate."
+        else
+            openssl req -x509 -newkey rsa:3072 -nodes -days 825 \
+                -keyout "$SECRETS/signing.key.pem" -out "$SECRETS/signing.crt.pem" \
+                -subj "/CN=PixSmith Authorization Staging Signing (rolled $(date -u +%Y-%m-%d))" \
+                -addext "keyUsage=critical,digitalSignature" 2>/dev/null \
+                || die "could not generate the new signing certificate."
+        fi
+
+        openssl pkcs12 -export -inkey "$SECRETS/signing.key.pem" -in "$SECRETS/signing.crt.pem" \
+            -out "$SECRETS/signing.pfx" -passout "pass:$CERT_PASSWORD"
+        rm -f "$SECRETS/signing.key.pem" "$SECRETS/signing.crt.pem"
+        generated="yes"
+        ROLLOVER_DID_ROTATE="yes"
+    fi
+
+    [ -s "$PREVIOUS_PFX" ] || die "signing-previous.pfx is missing after the rollover step."
+    RETIRING_MOUNT=(-v "$PREVIOUS_PFX":/run/secrets/signing-previous.pfx:ro,z)
+    RETIRING_ENV=(
+        -e OpenIddict__Certificates__SigningRetiring__Path=/run/secrets/signing-previous.pfx
+        -e OpenIddict__Certificates__SigningRetiring__Password="$CERT_PASSWORD"
+    )
+fi
+
 # The proxy's TLS certificate. Self-signed, so browsers warn once; curl needs
 # --cacert staging/secrets/tls.crt.
 if [ ! -s "$SECRETS/tls.crt" ]; then
@@ -512,6 +578,7 @@ $ENGINE run -d --name "$SERVER_CONTAINER" \
     -v "$SERVER_VOLUME":/app/data \
     -v "$SECRETS/signing.pfx":/run/secrets/signing.pfx:ro,z \
     -v "$SECRETS/encryption.pfx":/run/secrets/encryption.pfx:ro,z \
+    ${RETIRING_MOUNT[@]+"${RETIRING_MOUNT[@]}"} \
     -e ASPNETCORE_ENVIRONMENT=Staging \
     -e Database__Provider=Postgres \
     -e ConnectionStrings__DefaultConnection="Host=postgres;Port=5432;Database=${POSTGRES_DB};Username=${APP_DB_USER};Password=${APP_DB_PASSWORD}" \
@@ -522,6 +589,7 @@ $ENGINE run -d --name "$SERVER_CONTAINER" \
     -e OpenIddict__Certificates__Signing__Password="$CERT_PASSWORD" \
     -e OpenIddict__Certificates__Encryption__Path=/run/secrets/encryption.pfx \
     -e OpenIddict__Certificates__Encryption__Password="$CERT_PASSWORD" \
+    ${RETIRING_ENV[@]+"${RETIRING_ENV[@]}"} \
     -e ForwardedHeaders__KnownProxies__0="$PROXY_IP" \
     -e Security__AllowPkceExemptClients="$ALLOW_PKCE_EXEMPT" \
     -e RateLimiting__Enabled="$RATE_LIMITING_ENABLED" \
@@ -684,6 +752,19 @@ if [ "$ALLOW_PKCE_EXEMPT" = true ]; then
     warn "and restart without STAGING_ALLOW_PKCE_EXEMPT."
     printf '\n'
 fi
+if [ -n "$ROLLOVER" ]; then
+    if [ "${ROLLOVER_DID_ROTATE:-}" = yes ]; then
+        warn "Signing key ROTATED. The previous key is in staging/secrets/signing-previous.pfx and is published as the retiring key."
+    else
+        warn "Signing rollover already done; still publishing staging/secrets/signing-previous.pfx as the retiring key."
+    fi
+    if [ "$ROLLOVER" = prepublish ]; then
+        warn "The new certificate is dated one day ahead, so it is published but does NOT sign yet -- restart after that date to switch over."
+    fi
+    warn "The startup log says which key signs: $ENGINE logs $SERVER_CONTAINER | grep 'signing key'"
+    warn "Run without STAGING_SIGNING_ROLLOVER to stop publishing the retiring key (the file is kept)."
+fi
+
 if [ -n "$RESET_TOKEN_SECONDS" ]; then
     warn "Password-reset links expire after ${RESET_TOKEN_SECONDS}s, not the production lifetime. Restart without STAGING_RESET_TOKEN_SECONDS to put it back."
     printf '\n'
