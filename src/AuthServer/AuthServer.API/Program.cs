@@ -1,5 +1,7 @@
 ﻿using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
+using Microsoft.IdentityModel.Tokens;
+using OpenIddict.Server;
 using Microsoft.OpenApi;
 using PixSmith.Authorization.API;
 using PixSmith.Authorization.API.Security;
@@ -104,6 +106,46 @@ using (var scope = app.Services.CreateScope())
 
 	app.Logger.LogInformation(
 		"Password-reset links expire after {Lifetime}.", resetTokens.TokenLifespan);
+}
+
+// The signing key's size, said out loud at startup. Raising it in a generator script re-keys
+// nothing by itself -- every one of these scripts creates a certificate only when the file is
+// missing -- so a stack that was never re-keyed goes on signing with the old key and looks no
+// different from outside. This is the line that tells you which you have.
+{
+	var serverOptions = app.Services
+		.GetRequiredService<IOptions<OpenIddictServerOptions>>().Value;
+
+	// SigningCredentials is already sorted at this point: OpenIddict orders it in its own
+	// PostConfigure and signs with First(), so index 0 is the key that signs and everything
+	// after it is published for verification only. Reading the list rather than the
+	// configuration is the whole point -- the configuration says which certificate was named
+	// `Signing`, and that is not what decides.
+	for (var i = 0; i < serverOptions.SigningCredentials.Count; i++)
+	{
+		var credential = serverOptions.SigningCredentials[i];
+		var notAfter = (credential.Key as X509SecurityKey)?.Certificate.NotAfter;
+
+		app.Logger.LogInformation(
+			"Token signing key [{Role}]: {Algorithm}, {KeySize} bits, kid {Kid}, expires {NotAfter}.",
+			i == 0 ? "signs" : "published for verification only",
+			credential.Algorithm,
+			credential.Key.KeySize,
+			credential.Key.KeyId ?? "none",
+			notAfter?.ToString("yyyy-MM-dd") ?? "n/a");
+	}
+
+	// Worth saying plainly, because it is the way a rollover goes wrong: among valid X.509
+	// keys OpenIddict signs with the one whose certificate expires LAST, so a replacement
+	// issued with a nearer expiry than the key it replaces never takes over.
+	if (serverOptions.SigningCredentials.Count > 1)
+	{
+		app.Logger.LogInformation(
+			"{Count} signing keys are published; the one that signs is the valid certificate " +
+			"with the furthest expiry, which is OpenIddict's own ordering and not the order " +
+			"they are configured in.",
+			serverOptions.SigningCredentials.Count);
+	}
 }
 
 if (app.Environment.IsDevelopment())

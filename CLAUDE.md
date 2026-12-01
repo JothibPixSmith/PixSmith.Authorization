@@ -178,6 +178,47 @@ overrides are not optional — without them every `Dictionary<string, …>` requ
 `NotSupportedException` the moment the converter is registered. A `%00` in the *path* never
 reaches any of this: nginx and Kestrel both refuse it in the request line.
 
+**Tokens are signed with an RSA 3072 key, and raising that number re-keys nothing by itself.**
+The signing key's public half is published at `/.well-known/jwks`; forging a signature against
+it mints a token for any user, with any claim, until the key is withdrawn, and the staging
+certificates are `-days 825` while the production example is `-days 3650`. 2048 is the floor
+recommendations have been moving off (112-bit security, dated to 2030 by NIST SP 800-57), not a
+margin, so `staging/start.sh` generates 3072 for both token certificates — the encryption one
+too, although nothing outside checks it, so that a later reader need not wonder whether the
+difference was deliberate. The proxy's TLS certificate is untouched at 2048: it is a different
+trust anchor with a different lifetime, and the browser warning makes it self-announcing.
+
+The trap is that every generator here creates a certificate **only when the file is missing**,
+so changing the key size leaves an existing stack signing with its old key, indistinguishable
+from outside. That is why `Program.cs` logs `Token signing key: {Algorithm}, {KeySize} bits
+(kid ...)` at startup, reading `IOptions<OpenIddictServerOptions>.SigningCredentials` after the
+host is built — it is the only thing that tells a re-keyed deployment from one that silently
+was not. Re-keying means `rm staging/secrets/signing.pfx encryption.pfx` first.
+
+What staging does abruptly, production must not. Integrated applications cache JWKS and select
+a key by `kid`, so replacing the certificate invalidates every token already issued and fails
+validation everywhere that has not refetched. `OpenIddict:Certificates:SigningRetiring` is the
+optional second signing certificate that makes the overlap possible: both keys are published in
+the JWKS, tokens signed by either keep validating, and the retiring entry is withdrawn once
+everything it signed has expired. Configured without `Signing` it is refused, since on its own
+it would be the current key.
+
+**Which of the two actually signs is OpenIddict's decision, and it is not the one you would
+guess.** OpenIddict sorts `OpenIddictServerOptions.SigningCredentials` in its own
+`PostConfigure` and signs with `SigningCredentials.First()`, so the order
+`OpenIddictCertificates` registers them in is discarded before it is ever read — a control run
+with the registrations swapped leaves every test passing. Among valid X.509 keys the comparer
+prefers "the one with the furthest expiration date", so the key that signs is **the one that
+expires last** — not the newest, not the one named `Signing`. A replacement generated with a
+nearer `NotAfter` than the key it replaces never takes over, and nothing fails: measured on a
+real run, a 2048-bit retiring certificate with a later expiry went on signing while the new
+3072-bit one sat in the JWKS as verification-only. That is why `Program.cs` labels each key
+`[signs]` or `[published for verification only]` with its expiry, and why
+`OpenIddictSigningKeyOrderTests` asserts the rule against its own grain — the `Signing` slot
+holds the *nearer* expiry there, so a passing test proves expiry decides rather than the slot.
+An OpenIddict upgrade that changed the comparer would otherwise re-point a deployment
+mid-rollover at the key it was withdrawing, silently.
+
 **A pin is not a patch level: something has to pull, and something has to recreate.** Both
 start scripts refresh the base images before building (step 2/3, "Base images"), because
 `build` reuses whatever base layer is already on the machine for as long as it is there — no

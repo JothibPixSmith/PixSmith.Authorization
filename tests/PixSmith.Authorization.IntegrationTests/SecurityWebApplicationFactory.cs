@@ -70,6 +70,19 @@ public sealed class SecurityWebApplicationFactory : WebApplicationFactory<Progra
     {
         builder.UseEnvironment("Testing");
 
+        // Also applied as host settings, which land in configuration *before* Program runs.
+        // ConfigureAppConfiguration below adds its sources after AddInfrastructure has already
+        // read builder.Configuration, so anything consumed during service registration — the
+        // token certificates, which OpenIddict needs at that moment and cannot be handed later
+        // — is invisible to it. Without this an override is silently ignored and the test runs
+        // against whatever the default was, which is a passing test that proves nothing.
+        // Both are applied, with the same values, so it does not matter which a given setting
+        // is read through.
+        foreach (var (key, value) in _settings)
+        {
+            if (value is not null) builder.UseSetting(key, value);
+        }
+
         builder.ConfigureAppConfiguration((_, config) =>
         {
             config.AddInMemoryCollection(new Dictionary<string, string?>

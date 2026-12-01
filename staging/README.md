@@ -160,6 +160,34 @@ STAGING_RESET_TOKEN_SECONDS=60 ./staging/start.sh   # a link that dies in a minu
 Confirmed on this stack with `STAGING_RESET_TOKEN_SECONDS=60`: the link worked immediately and
 returned `Invalid or expired reset request.` after 70 seconds.
 
+## Token signing key
+
+The signing and encryption certificates are **RSA 3072**, generated into `staging/secrets/` by
+`start.sh`. The signing key is what every integrated application trusts: its public half is
+published at `/.well-known/jwks`, and anything able to forge a signature against it can mint a
+token for any user with any claim, for as long as the key lives — and these are `-days 825`.
+2048 is the floor recommendations have been moving off, not a margin.
+
+**Raising the size does not re-key an existing stack.** `start.sh` creates a certificate only
+when the file is missing, so a stack built before the change keeps signing with its old key and
+looks no different from outside. Delete the files to re-key:
+
+```bash
+rm -f staging/secrets/signing.pfx staging/secrets/encryption.pfx
+./staging/start.sh
+```
+
+The server says which key it is using on startup, which is how you tell the two apart:
+
+```
+Token signing key: RS256, 3072 bits (kid 5B8734F7...).
+```
+
+Re-keying invalidates every token and session issued before it, including any pen-test fixture
+holding one — fine here, and **not** a model for production, where applications select a key by
+`kid` and need the old and new published side by side for a rollover. The server cannot do that
+yet; see [../INTEGRATION.md](../INTEGRATION.md).
+
 ## Keeping the images patched
 
 Four images make up this stack. Two are pinned to an exact version, two float on a maintained

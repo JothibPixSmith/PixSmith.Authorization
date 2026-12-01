@@ -266,10 +266,23 @@ CERT_PASSWORD="$(cat "$SECRETS/certificate-password")"
 
 # Token signing and encryption: separate certificates, as production requires, each
 # restricted to its own key usage.
+#
+# 3072-bit, not 2048. The signing key is the one thing every integrated application trusts:
+# its public half is published at /.well-known/jwks and anything that can forge a signature
+# can mint a token for any user, with any claim, for as long as the key lives. These are
+# -days 825, so the horizon is years, and 2048 is the floor that recommendations have been
+# moving off rather than a comfortable margin (NIST SP 800-57 puts 2048 at 112-bit security
+# and dates it to 2030; 3072 is the 128-bit tier). The encryption certificate follows, not
+# because anything outside checks it, but so a future reader does not have to work out
+# whether the difference was deliberate.
+#
+# This only creates what is missing, so raising the size does NOT re-key an existing stack:
+# delete staging/secrets/signing.pfx and encryption.pfx first. Startup logs the key size, so
+# a stack that was never re-keyed says 2048 there.
 token_cert() {
     local name="$1" usage="$2" cn="$3"
     [ -s "$SECRETS/$name.pfx" ] && return
-    openssl req -x509 -newkey rsa:2048 -nodes -days 825 \
+    openssl req -x509 -newkey rsa:3072 -nodes -days 825 \
         -keyout "$SECRETS/$name.key.pem" -out "$SECRETS/$name.crt.pem" \
         -subj "/CN=$cn" -addext "keyUsage=critical,$usage" 2>/dev/null
     openssl pkcs12 -export -inkey "$SECRETS/$name.key.pem" -in "$SECRETS/$name.crt.pem" \

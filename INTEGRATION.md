@@ -439,6 +439,64 @@ Three things had to be fixed before an external app could integrate at all:
   separate certificates for signing and encryption, and keep them across deployments —
   replacing them has the same effect as an ephemeral key. Verified: the JWKS `kid` is
   identical across a restart.
+
+  **Generate the signing key at 3072 bits**, matching `staging/start.sh`:
+
+  ```bash
+  openssl req -x509 -newkey rsa:3072 -keyout k.pem -out c.pem -days 3650 -nodes \
+    -subj "/CN=PixSmith Authorization Signing"
+  openssl pkcs12 -export -inkey k.pem -in c.pem -out signing.pfx -passout pass:<password>
+  ```
+
+  This key's public half is published at `/.well-known/jwks`, and anything that can forge a
+  signature against it can mint a token for any user, with any claim, for as long as the key
+  lives — which `-days 3650` makes a decade. 2048 is the floor recommendations have been
+  moving off (NIST SP 800-57 rates it at 112-bit security and dates it to 2030), not a
+  comfortable margin. The server logs the size and `kid` it is actually signing with at
+  startup, which is how you tell a re-keyed deployment from one still carrying its first key:
+
+  ```
+  Token signing key: RS256, 3072 bits (kid ...).
+  ```
+- **Replacing a signing key is not a one-step change.** Integrated applications cache JWKS
+  and select a key by `kid`, so swapping the certificate invalidates every token already
+  issued and fails validation in every client that has not refetched. A rollover publishes
+  both keys for long enough that the old one's tokens have all expired — at least the access
+  token lifetime, and in practice the refresh window — signing with the new key while the old
+  one remains in JWKS for verification only, and is withdrawn afterwards.
+
+  `OpenIddict:Certificates:SigningRetiring` takes the outgoing certificate, in the same
+  `Path` / `Base64` / `Password` shape as `Signing`. Both keys are then published in the JWKS,
+  so tokens signed by either keep validating, and the retiring entry is withdrawn once every
+  token it signed has expired:
+
+  ```
+  OpenIddict:Certificates:Signing:Path                 /run/secrets/signing.pfx
+  OpenIddict:Certificates:Signing:Password             <password>
+  OpenIddict:Certificates:SigningRetiring:Path         /run/secrets/signing-previous.pfx
+  OpenIddict:Certificates:SigningRetiring:Password     <password>
+  ```
+
+  **Which of the two signs is decided by certificate expiry, not by the slot.** OpenIddict
+  sorts its signing credentials itself and signs with the first; among valid certificates its
+  comparer prefers *the one with the furthest expiry*. So the names are a statement of intent
+  and nothing more: a replacement certificate issued with a **nearer** `NotAfter` than the key
+  it replaces will not take over, and the outgoing key goes on signing. Generate the new
+  certificate with a longer life than the remaining life of the old one, and check the startup
+  log, which labels them:
+
+  ```
+  Token signing key [signs]: RS256, 3072 bits, kid 97CB641B..., expires 2029-03-16.
+  Token signing key [published for verification only]: RS256, 2048 bits, kid 3903E142..., expires 2028-02-01.
+  ```
+
+  Configuring `SigningRetiring` without `Signing` is refused: on its own it would simply be
+  the current key, which is the opposite of withdrawing it.
+
+  The ordering rule belongs to OpenIddict, so `OpenIddictSigningKeyOrderTests` pins it — an
+  upgrade that changed the comparer would otherwise silently re-point a deployment
+  mid-rollover at the key it was withdrawing, with nothing failing and no symptom but a `kid`
+  nobody was watching.
 - **Name the reverse proxy.** `X-Forwarded-Proto` decides whether a request counts as HTTPS,
   so it is honoured only from configured proxies; outside Development and Testing the server
   **refuses to start** without one:
