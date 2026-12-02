@@ -327,11 +327,19 @@ if [ -n "$ROLLOVER" ]; then
         mv "$SECRETS/signing.pfx" "$PREVIOUS_PFX"
 
         if [ "$ROLLOVER" = prepublish ]; then
-            # -not_before needs OpenSSL 3.4 or newer; -days is relative to it.
+            # Both dates are given explicitly. -days is NOT relative to -not_before: it counts
+            # from the moment the certificate is created, so `-not_before +1day -days 825`
+            # yields a certificate valid for 824 days from its start date, not 825. Measured on
+            # OpenSSL 4.0.3 -- created at T, -not_before T+10d, -days 100 gave notAfter T+100d.
+            # That is a day of silent drift here and would be a surprise in a real rollover, so
+            # the window is stated rather than inferred. Both options arrived in OpenSSL 3.4.
             openssl req -help 2>&1 | grep -q -- '-not_before' \
-                || die "this openssl has no -not_before, so it cannot date a certificate ahead. Use STAGING_SIGNING_ROLLOVER=1, or upgrade to OpenSSL 3.4+."
+                && openssl req -help 2>&1 | grep -q -- '-not_after' \
+                || die "this openssl has no -not_before/-not_after, so it cannot date a certificate ahead. Use STAGING_SIGNING_ROLLOVER=1, or upgrade to OpenSSL 3.4+."
             NOT_BEFORE="$(date -u -d '+1 day' +%Y%m%d%H%M%SZ)"
-            openssl req -x509 -newkey rsa:3072 -nodes -not_before "$NOT_BEFORE" -days 825 \
+            NOT_AFTER="$(date -u -d '+1 day +825 days' +%Y%m%d%H%M%SZ)"
+            openssl req -x509 -newkey rsa:3072 -nodes \
+                -not_before "$NOT_BEFORE" -not_after "$NOT_AFTER" \
                 -keyout "$SECRETS/signing.key.pem" -out "$SECRETS/signing.crt.pem" \
                 -subj "/CN=PixSmith Authorization Staging Signing (rolled $(date -u +%Y-%m-%d))" \
                 -addext "keyUsage=critical,digitalSignature" 2>/dev/null \

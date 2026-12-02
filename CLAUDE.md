@@ -236,9 +236,18 @@ until yyyy-MM-dd]`, which is also the only visible reminder that the restart is 
 `signing-previous.pfx`, a fresh 3072-bit key is generated, and the old file is mounted as the
 retiring one. It rotates only once, keyed on `signing-previous.pfx` already existing — a second
 run would otherwise retire the key it just promoted and discard the original. Running without
-the variable is the undo: the file stays on disk and stops being mounted. Note the script always
-generates with `-days 825`, so the new certificate always outlives the old one and the ordering
+the variable is the undo: the file stays on disk and stops being mounted. Every certificate it
+generates gets the same 825-day window, so the new one always outlives the old and the ordering
 comes out the intended way round; a hand-rolled certificate with a nearer expiry would not.
+
+One openssl detail that caught us, and that the pre-publish branch now avoids by passing
+`-not_after` explicitly: **`-days` is not relative to `-not_before`.** It counts from the moment
+the certificate is created, so `-not_before` a day ahead with `-days 825` yields a certificate
+valid for 824 days *from its start date*. Measured on OpenSSL 4.0.3 — created at `T`,
+`-not_before T+10d`, `-days 100` produced `notAfter T+100d`, not `T+110d`. The lost day is
+harmless; that it is invisible is not, which is why both dates are stated wherever a start date
+is set. Plain `-days` with no `-not_before` is unaffected and is what the ordinary certificates
+use.
 
 **A pin is not a patch level: something has to pull, and something has to recreate.** Both
 start scripts refresh the base images before building (step 2/3, "Base images"), because

@@ -505,15 +505,22 @@ Three things had to be fixed before an external app could integrate at all:
   closes that window: it is published immediately and starts signing later, so by the time it
   does, every such client has already picked it up.
 
-  1. **Issue the new certificate with a start date a few days ahead.** `-not_before` needs
-     OpenSSL 3.4 or newer, and `-days` counts from it:
+  1. **Issue the new certificate with a start date a few days ahead.** `-not_before` and
+     `-not_after` both need OpenSSL 3.4 or newer. Give **both** dates rather than
+     `-not_before` with `-days`:
 
      ```bash
      openssl req -x509 -newkey rsa:3072 -nodes \
-       -not_before 20261208000000Z -days 825 \
+       -not_before 20261208000000Z -not_after 20290311000000Z \
        -keyout k.pem -out c.pem -subj "/CN=PixSmith Authorization Signing" \
        -addext "keyUsage=critical,digitalSignature"
      ```
+
+     `-days` is **not** relative to `-not_before` — it counts from the moment the certificate is
+     created, so `-not_before` a day ahead with `-days 825` produces a certificate valid for 824
+     days from its start date. Measured on OpenSSL 4.0.3: created at `T`, `-not_before T+10d`,
+     `-days 100` gave `notAfter T+100d`. The drift is harmless but it is silent, and stating
+     both dates removes the question.
 
      Give it a **later expiry than the certificate it replaces**, or it will never take over.
 

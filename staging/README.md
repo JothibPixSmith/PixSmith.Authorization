@@ -210,7 +210,8 @@ discard the original, which is the one habit a rehearsal must not teach.
 
 To undo, run without the variable. `signing-previous.pfx` stays on disk and simply stops being
 mounted, so the retiring key leaves the JWKS and the file is still there if you are not
-finished.
+finished. To rehearse again from scratch, delete it first — while it exists, the variable only
+re-publishes it and no rotation happens.
 
 **What `prepublish` shows.** The new certificate's `NotBefore` is one day ahead, so it is
 published but does not sign; the previous key goes on signing until the stack is restarted
@@ -219,21 +220,28 @@ after that date. That is the gentle rollover of
 and the restart is a real step rather than a formality: OpenIddict settles the key order once at
 startup and never revisits it, so a key becoming valid while the process runs changes nothing.
 
-Confirmed on this stack. Immediate rotation — both keys published, the new one signing:
+**Both dates are set explicitly, not with `-days`.** `-days` is not relative to
+`-not_before`: it counts from the moment the certificate is created, so a start date a day
+ahead with `-days 825` would quietly yield 824 days of validity from that date. The script
+passes `-not_before` and `-not_after`, so the window is what it says.
+
+Confirmed on this stack. Immediate rotation — both keys published, the new one signing. And
+pre-published, where the new key is published but silent, and the startup log says so:
 
 ```
-JWKS:              FECA9074... (3072), 97CB641B... (3072)
-token signed with: FECA9074...        ← the new key
+Token signing key [signs]: RS256, 3072 bits, kid E3B50259..., expires 2029-03-05.
+Token signing key [published, not valid until 2026-12-02]: RS256, 3072 bits, kid 74E09BDE..., expires 2029-03-06.
+
+JWKS:              E3B50259... (valid), 74E09BDE... (not valid until tomorrow)
+token signed with: E3B50259...        ← still the previous key
 ```
 
-Pre-published — both keys published, the new one silent until its date:
+Note the new key expires a day *later*, which is what lets it take over at the restart. After a
+plain run, one key in the JWKS with the file kept on disk.
 
-```
-JWKS:              FECA9074... (valid), 7ACDB1BA... (not valid until tomorrow)
-token signed with: FECA9074...        ← still the previous key
-```
-
-And after a plain run, one key in the JWKS with the file kept on disk.
+Reading the log needs `2>/dev/null`: Npgsql writes a harmless `libgssapi_krb5.so.2` probe
+failure to the container's stderr at startup, since the runtime image carries no Kerberos
+libraries and none are needed for `scram-sha-256`.
 
 Note `./staging/stop.sh --purge` deletes the secrets directory, rehearsal files included.
 
