@@ -158,6 +158,36 @@ using (var scope = app.Services.CreateScope())
 	}
 }
 
+// The token lifetimes actually in force, read from the built options rather than from
+// configuration — the options carry OpenIddict's default when nothing configured one, and a
+// line that only printed what was configured would say nothing at all on the deployment where
+// the number matters most. A short lifetime is a staging convenience, so it is said as a
+// warning: it is the one line that distinguishes a stack still running a test lifetime from
+// one that was restarted without it.
+{
+	var serverOptions = app.Services
+		.GetRequiredService<IOptions<OpenIddictServerOptions>>().Value;
+
+	var message = "Token lifetimes: access {AccessToken}, authorization code {Code}, "
+		+ "identity token {IdentityToken}, device code {DeviceCode}.";
+	object?[] values =
+	[
+		serverOptions.AccessTokenLifetime, serverOptions.AuthorizationCodeLifetime,
+		serverOptions.IdentityTokenLifetime, serverOptions.DeviceCodeLifetime
+	];
+
+	if (PixSmith.Authorization.API.Security.TokenLifetimes.AnyConfigured(app.Configuration))
+	{
+		app.Logger.LogWarning(
+			message + " Access-token and/or authorization-code lifetimes are configured and are "
+			+ "NOT OpenIddict's defaults; production leaves them unset.", values);
+	}
+	else
+	{
+		app.Logger.LogInformation(message, values);
+	}
+}
+
 if (app.Environment.IsDevelopment())
 {
 	app.UseSwagger();

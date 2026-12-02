@@ -215,6 +215,49 @@ if [ -n "$RESET_TOKEN_SECONDS" ]; then
     RESET_TOKEN_ENV=(-e Identity__PasswordResetTokenSeconds="$RESET_TOKEN_SECONDS")
 fi
 
+# Access-token and authorization-code lifetimes (CR-22). Unset by default: OpenIddict's own
+# hour and five minutes are what production runs, and staging is only useful while it behaves
+# like production. They exist because neither can be waited out inside a run — an hour to see
+# an access token refused, five minutes to see a code go stale.
+#
+#   STAGING_ACCESS_TOKEN_SECONDS=30 ./staging/start.sh   # a token that dies in half a minute
+#   STAGING_AUTH_CODE_SECONDS=15 ./staging/start.sh      # a code too old to redeem in 15s
+#   ./staging/start.sh                                   # OpenIddict's defaults again
+#
+# The range is 10-150s, narrower than the server's own ceilings on purpose: this is the knob
+# for watching something expire, and the server refuses a *long* value anyway (lengthening
+# these is a security posture, not a test convenience). Below 10s the lifetime starts to
+# expire inside the request that uses it, which reads as a broken flow rather than as expiry.
+LIFETIME_MIN=10
+LIFETIME_MAX=150
+LIFETIME_ENV=()
+ACCESS_TOKEN_SECONDS="${STAGING_ACCESS_TOKEN_SECONDS:-}"
+AUTH_CODE_SECONDS="${STAGING_AUTH_CODE_SECONDS:-}"
+
+# Same shape for both, and the same reason the reset lifetime is validated here as well as in
+# the server: the answer should come from the script, not from a container that boots and dies.
+check_lifetime() {   # variable name, value
+    case "$2" in
+        # A negative is well-formed and out of range, not malformed; "not a whole number"
+        # about -30 sends the reader hunting for a typo that is not there.
+        -[0-9]*)  die "$1 is $2. It must be between ${LIFETIME_MIN} and ${LIFETIME_MAX} seconds. Unset it for the production lifetime." ;;
+        *[!0-9]*) die "$1 must be a whole number of seconds." ;;
+    esac
+    [ "$2" -ge "$LIFETIME_MIN" ] 2>/dev/null \
+        || die "$1 is $2, under the ${LIFETIME_MIN}s floor: a lifetime that short expires inside the request that uses it, which looks like a broken flow rather than expiry."
+    [ "$2" -le "$LIFETIME_MAX" ] 2>/dev/null \
+        || die "$1 is $2, over the ${LIFETIME_MAX}s ceiling. This knob is for watching something expire inside a run; unset it for the production lifetime."
+}
+
+if [ -n "$ACCESS_TOKEN_SECONDS" ]; then
+    check_lifetime STAGING_ACCESS_TOKEN_SECONDS "$ACCESS_TOKEN_SECONDS"
+    LIFETIME_ENV+=(-e Tokens__AccessTokenSeconds="$ACCESS_TOKEN_SECONDS")
+fi
+if [ -n "$AUTH_CODE_SECONDS" ]; then
+    check_lifetime STAGING_AUTH_CODE_SECONDS "$AUTH_CODE_SECONDS"
+    LIFETIME_ENV+=(-e Tokens__AuthorizationCodeSeconds="$AUTH_CODE_SECONDS")
+fi
+
 # Podman (netavark) exposes a network's subnets as .Subnets[].Subnet; Docker nests them
 # under .IPAM.Config[].Subnet. Each engine errors on the other's template, so try both —
 # and a non-existent network fails both, which is the signal to create it.
@@ -607,6 +650,7 @@ $ENGINE run -d --name "$SERVER_CONTAINER" \
     -e RefreshTokens__AbsoluteLifetimeSeconds="$REFRESH_ABSOLUTE_SECONDS" \
     -e RefreshTokens__SlidingLifetimeSeconds="$REFRESH_SLIDING_SECONDS" \
     ${RESET_TOKEN_ENV[@]+"${RESET_TOKEN_ENV[@]}"} \
+    ${LIFETIME_ENV[@]+"${LIFETIME_ENV[@]}"} \
     -e AdminSeed__Email="$ADMIN_EMAIL" \
     -e AdminSeed__Username=admin \
     -e AdminSeed__Password="$ADMIN_PASSWORD" \
@@ -742,6 +786,36 @@ for weak in AES128-SHA AES256-SHA AES128-SHA256 ECDHE-RSA-AES128-SHA; do
 done
 ok "TLS 1.2 refuses static-RSA and CBC/SHA-1 suites"
 
+# CR-22. A short access-token lifetime is only useful if it is the one the server is actually
+# issuing against, and the way that goes wrong is silent: the variable is set, the container
+# was not recreated, and every token still lives an hour. `expires_in` in the token response is
+# the server's own statement of the lifetime it just used, so this asks it.
+#
+# The secret is read by curl out of the file rather than passed as an argument: argv is world-
+# readable on this machine for as long as the request lasts. --data-urlencode also covers a
+# future generator whose alphabet is not URL-safe (today's is base64url, so nothing is escaped).
+#
+# Client credentials because it needs no browser. There is no equivalent probe for the
+# authorization-code lifetime: redeeming a code means driving the login page, so the summary
+# warning below is what reports that one.
+if [ -n "$ACCESS_TOKEN_SECONDS" ]; then
+    expires_in="$(curl_tls -X POST "$BASE_URI/connect/token" \
+        -d grant_type=client_credentials -d client_id=m2m-client \
+        --data-urlencode "client_secret@$SECRETS/m2m-client-secret" \
+        | sed -n 's/.*"expires_in":[[:space:]]*\([0-9]*\).*/\1/p')"
+    [ -n "$expires_in" ] \
+        || die "the token endpoint returned no expires_in for a client_credentials grant, so the access-token lifetime could not be confirmed."
+    # A second can pass between OpenIddict stamping exp and computing expires_in from it, so
+    # the response may be a second or two short of the configured lifetime. It must never be
+    # longer, and it must not be the one-hour default.
+    if [ "$expires_in" -gt "$ACCESS_TOKEN_SECONDS" ] \
+        || [ "$expires_in" -lt "$((ACCESS_TOKEN_SECONDS - 2))" ]; then
+        die "expires_in is ${expires_in}s but STAGING_ACCESS_TOKEN_SECONDS is ${ACCESS_TOKEN_SECONDS}s.
+     The running container is not the one this setting was passed to -- it was not recreated."
+    fi
+    ok "access tokens expire in ${expires_in}s, as configured (${ACCESS_TOKEN_SECONDS}s)"
+fi
+
 # ── Summary ──────────────────────────────────────────────────────────────────
 
 printf '\n\033[1;32m▸ Staging stack ready\033[0m\n'
@@ -781,5 +855,10 @@ if [ "$REFRESH_ABSOLUTE_SECONDS" != "$REFRESH_ABSOLUTE_DEFAULT" ] \
     || [ "$REFRESH_SLIDING_SECONDS" != "$REFRESH_SLIDING_DEFAULT" ]; then
     warn "Refresh-token lifetimes are NOT production values: absolute ${REFRESH_ABSOLUTE_SECONDS}s, sliding ${REFRESH_SLIDING_SECONDS}s (production: ${REFRESH_ABSOLUTE_DEFAULT}s / ${REFRESH_SLIDING_DEFAULT}s)."
     warn "Tokens already issued keep the deadline they were stamped with; restart without the overrides and re-authenticate for production behaviour."
+    printf '\n'
+fi
+if [ -n "$ACCESS_TOKEN_SECONDS" ] || [ -n "$AUTH_CODE_SECONDS" ]; then
+    warn "Token lifetimes are NOT production values: access ${ACCESS_TOKEN_SECONDS:-3600 (OpenIddict default)}s, authorization code ${AUTH_CODE_SECONDS:-300 (OpenIddict default)}s."
+    warn "Nothing here is long enough for ordinary use -- a token or code will expire mid-flow. Restart without STAGING_ACCESS_TOKEN_SECONDS / STAGING_AUTH_CODE_SECONDS to put them back."
     printf '\n'
 fi

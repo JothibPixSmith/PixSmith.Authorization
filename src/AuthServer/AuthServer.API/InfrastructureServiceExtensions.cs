@@ -312,6 +312,13 @@ public static class InfrastructureServiceExtensions
 				// than silently falling back to keys that rotate on every restart.
 				Security.OpenIddictCertificates.Configure(options, configuration, environment);
 
+				// Access-token and authorization-code lifetimes. Unset here and in production,
+				// where OpenIddict's own one hour and five minutes apply; configured only so a
+				// check that has to see a token *expire* does not have to wait an hour for it.
+				// See TokenLifetimes — a bad value fails startup, and the ceiling there is what
+				// stops the same knob being used to lengthen them.
+				Security.TokenLifetimes.Configure(options, configuration);
+
 				var aspNetCore = options.UseAspNetCore()
 					.EnableAuthorizationEndpointPassthrough()
 					.EnableTokenEndpointPassthrough()

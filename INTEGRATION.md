@@ -589,6 +589,15 @@ Three things had to be fixed before an external app could integrate at all:
   often it was refreshed, and any one token dies after 14 days unused. Past the cap
   `/connect/token` answers `invalid_grant`, and your app must send the user back through
   `/connect/authorize` rather than treating it as a transient error.
+- **An access token lasts an hour, and that hour is unrevocable.** It is a signed JWT your API
+  validates against the published key with no call back to the auth server, so signing a user
+  out does not stop a token already issued (see *Signing out everywhere* above: that revokes
+  refresh tokens and sessions). Treat the lifetime as the window you are accepting.
+  `Tokens:AccessTokenSeconds` and `Tokens:AuthorizationCodeSeconds` can shorten it and the code
+  lifetime, but **leave them unset in production**: they exist so a test can watch a token
+  expire without waiting an hour, they are capped at 24 hours and 10 minutes respectively, and
+  the server refuses to start on a zero, negative or over-long value. Whatever is in force is
+  logged at startup (`Token lifetimes: access …`), as a warning while either is configured.
 - **Revoke the refresh token when your app logs a user out.** Every client created through the
   admin API is granted `/connect/revoke` (RFC 7009), and `POST token=<refresh token>&client_id=…`
   is all it takes. Ending your app's own session leaves the refresh token usable otherwise — the

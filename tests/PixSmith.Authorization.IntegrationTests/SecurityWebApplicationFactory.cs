@@ -418,6 +418,59 @@ public sealed class SecurityWebApplicationFactory : WebApplicationFactory<Progra
     public async Task<TokenPair> GetUserTokensAsync(
         string clientId, string email, string scope, string? organization = null)
     {
+        var authorized = await AuthorizeForCodeAsync(clientId, email, scope, organization);
+
+        var token = await RedeemAsync(authorized);
+        var redeemed = await token.Content.ReadFromJsonAsync<JsonElement>();
+        if (!token.IsSuccessStatusCode)
+            throw new InvalidOperationException($"token exchange failed: {redeemed}");
+
+        return new TokenPair(
+            redeemed.GetProperty("access_token").GetString(),
+            redeemed.TryGetProperty("refresh_token", out var issued) ? issued.GetString() : null);
+    }
+
+    /// <summary>An authorization code in hand, with everything needed to redeem it.</summary>
+    private sealed record AuthorizedCode(
+        HttpClient Client, string ClientId, string RedirectUri, string Code, string Verifier);
+
+    /// <summary>The outcome of redeeming a code, including a refusal.</summary>
+    public sealed record CodeExchange(System.Net.HttpStatusCode Status, string? Error);
+
+    /// <summary>
+    /// Drives the flow to a code, waits, and only then redeems it. Separated from
+    /// <see cref="GetUserTokensAsync"/> because the authorization-code lifetime cannot be
+    /// observed any other way: the code has to sit unredeemed while the clock runs.
+    /// </summary>
+    public async Task<CodeExchange> RedeemCodeAfterAsync(
+        string clientId, string email, string scope, TimeSpan delay,
+        string? organization = null)
+    {
+        var authorized = await AuthorizeForCodeAsync(clientId, email, scope, organization);
+
+        if (delay > TimeSpan.Zero) await Task.Delay(delay);
+
+        var response = await RedeemAsync(authorized);
+        var body = await response.Content.ReadFromJsonAsync<JsonElement>();
+
+        return new CodeExchange(
+            response.StatusCode,
+            body.TryGetProperty("error", out var error) ? error.GetString() : null);
+    }
+
+    private Task<HttpResponseMessage> RedeemAsync(AuthorizedCode authorized) =>
+        authorized.Client.PostAsync("/connect/token", new FormUrlEncodedContent(
+        [
+            new KeyValuePair<string, string>("grant_type", "authorization_code"),
+            new("client_id", authorized.ClientId),
+            new("redirect_uri", authorized.RedirectUri),
+            new("code", authorized.Code),
+            new("code_verifier", authorized.Verifier),
+        ]));
+
+    private async Task<AuthorizedCode> AuthorizeForCodeAsync(
+        string clientId, string email, string scope, string? organization = null)
+    {
         await EnsureRedirectUriAsync(clientId);
 
         // https, for the same reason CreateApiClient uses it: the host enforces transport
@@ -500,23 +553,7 @@ public sealed class SecurityWebApplicationFactory : WebApplicationFactory<Progra
             ?? throw new InvalidOperationException(
                 $"authorize did not return a code: {location.Query}");
 
-        // ── Redeem ───────────────────────────────────────────────────────────
-        var token = await client.PostAsync("/connect/token", new FormUrlEncodedContent(
-        [
-            new KeyValuePair<string, string>("grant_type", "authorization_code"),
-            new("client_id", clientId),
-            new("redirect_uri", redirectUri),
-            new("code", code),
-            new("code_verifier", verifier),
-        ]));
-
-        var body = await token.Content.ReadFromJsonAsync<JsonElement>();
-        if (!token.IsSuccessStatusCode)
-            throw new InvalidOperationException($"token exchange failed: {body}");
-
-        return new TokenPair(
-            body.GetProperty("access_token").GetString(),
-            body.TryGetProperty("refresh_token", out var refresh) ? refresh.GetString() : null);
+        return new AuthorizedCode(client, clientId, redirectUri, code, verifier);
     }
 
     protected override void Dispose(bool disposing)

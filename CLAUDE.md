@@ -443,11 +443,28 @@ pinning that down.
 
 What remains open is an access token already issued: it is a signed JWT validated against the
 key, with no entry consulted, so it stays good until it expires (an hour; the OpenIddict
-default, nothing overrides it). Closing that window too means `EnableTokenEntryValidation`,
+default, which nothing configures outside staging — see below). Closing that window too means `EnableTokenEntryValidation`,
 which buys immediate revocation at one database read per API request — the exact cost that
 pointing the default authenticate scheme at the token validation handler removed. Shortening the
 access-token lifetime is the cheaper lever, at the price of more refreshes, and refreshes are the
 expensive requests.
+
+**The access-token and authorization-code lifetimes can be shortened, and only shortened.**
+`Tokens:AccessTokenSeconds` and `Tokens:AuthorizationCodeSeconds` (`TokenLifetimes`) are unset
+in production, where OpenIddict's hour and five minutes apply; they exist because neither can
+be waited out inside a test run. Three things are deliberate. A non-positive value fails
+startup rather than meaning "unset", because OpenIddict reads a *null* lifetime as "never
+expires" — the opposite of what writing 0 means. A value over the ceiling fails too (24 hours
+for an access token, 10 minutes for a code per RFC 6749 §4.1.2): shortening these is a test
+convenience, lengthening them is a different security posture, and an access token is a signed
+JWT with no storage lookup, so its lifetime *is* the window in which a stolen one cannot be
+revoked. And the lifetimes in force are logged at startup from the built
+`OpenIddictServerOptions` rather than from configuration — a line printing only what was
+configured says nothing on the deployment where the number matters. `staging/start.sh` exposes
+them as `STAGING_ACCESS_TOKEN_SECONDS` / `STAGING_AUTH_CODE_SECONDS`, bounded to 10–150s, and
+then asserts the token response's `expires_in` matches: the failure worth catching is the
+variable set against a container that was never recreated, where every token still lives an
+hour and nothing says so.
 
 **Logout without a valid `id_token_hint` is confirmed, not silent.** `/connect/logout` is just a
 URL: any site could navigate a signed-in user's browser to it and end their SSO session

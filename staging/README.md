@@ -125,6 +125,45 @@ Two things to know:
 Confirmed on this stack with a two-minute cap: refreshes at 0, 20, 40, 60, 80 and 100 seconds
 all returned 200, and the one at 120 seconds returned `400 invalid_grant`.
 
+## Access-token and authorization-code lifetimes
+
+An access token lasts **1 hour** and an authorization code **5 minutes** — OpenIddict's own
+defaults, which nothing configures in production. Both are too long to wait out inside a run,
+so staging can shorten them:
+
+```bash
+# A token that dies in half a minute, and a code too old to redeem after 15 seconds.
+STAGING_ACCESS_TOKEN_SECONDS=30 STAGING_AUTH_CODE_SECONDS=15 ./staging/start.sh
+
+./staging/start.sh                 # OpenIddict's defaults again
+```
+
+`start.sh` warns on the way out while either is set, and the startup log reports the lifetimes
+in force as a warning rather than an information line for the same reason:
+
+```
+podman logs pixsmith-staging-auth 2>/dev/null | grep 'Token lifetimes'
+```
+
+Four things to know:
+
+- **The range is 10–150 seconds**, narrower than what the server accepts. Below 10s a lifetime
+  starts expiring inside the request that uses it, which reads as a broken flow rather than as
+  expiry. The ceiling is because this is the knob for watching something expire; the server
+  refuses a long value outright (24 hours for an access token, 10 minutes for a code per
+  RFC 6749 §4.1.2), since lengthening these is a change of security posture and not a test
+  convenience. Zero, negative and non-numeric fail startup in both the script and the server.
+- **`expires_in` is checked after the restart.** `start.sh` asks for a client-credentials token
+  and asserts the response's `expires_in` matches what was requested. The failure this catches
+  is the quiet one: the variable set, the container not recreated, every token still living an
+  hour. There is no equivalent probe for the code lifetime — redeeming a code means driving the
+  login page — so that one is only reported in the warning.
+- **An access token already issued keeps the lifetime it was stamped with.** It is a signed JWT
+  validated against the published key with no storage lookup, so nothing can shorten one after
+  the fact; restart and get a new token.
+- **Nothing here is long enough for ordinary use.** With these set, expect a token or a code to
+  expire mid-flow — that is the point. Restart without them before testing anything else.
+
 ## Password-reset link lifetime
 
 A reset link lasts **30 minutes** (`Identity:PasswordResetTokenSeconds`, in seconds), not the
