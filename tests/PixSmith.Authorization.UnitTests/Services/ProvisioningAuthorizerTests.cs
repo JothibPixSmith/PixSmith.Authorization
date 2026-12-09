@@ -38,6 +38,35 @@ public sealed class ProvisioningAuthorizerTests : IDisposable
         Assert.Equal(["ops-alice", "ops-bob"], outcome.SignedBy);
     }
 
+    /// <summary>
+    /// The state a curve migration actually runs in: one holder has reissued on P-384, the
+    /// other has not. Both signatures must count toward the same quorum, or the migration
+    /// would have to happen for every holder at once — which, for keys held offline by
+    /// separate humans, means it does not happen at all.
+    /// </summary>
+    [Fact]
+    public async Task A_quorum_may_mix_P256_and_P384_keys()
+    {
+        var alice = new Operator("ops-alice", "P-384");
+        var bob   = new Operator("ops-bob");            // still on P-256
+        var sut   = Build(requiredSignatures: 2, alice, bob);
+
+        var outcome = await sut.AuthorizeAsync(Attempt(alice, bob));
+
+        Assert.True(outcome.Authorized);
+        Assert.Equal(["ops-alice", "ops-bob"], outcome.SignedBy);
+    }
+
+    [Fact]
+    public async Task A_quorum_of_P384_keys_is_authorized()
+    {
+        var alice = new Operator("ops-alice", "P-384");
+        var bob   = new Operator("ops-bob", "P-384");
+        var sut   = Build(requiredSignatures: 2, alice, bob);
+
+        Assert.True((await sut.AuthorizeAsync(Attempt(alice, bob))).Authorized);
+    }
+
     [Fact]
     public async Task Successful_request_records_the_signers_for_audit()
     {
@@ -304,15 +333,25 @@ public sealed class ProvisioningAuthorizerTests : IDisposable
 
     public void Dispose() => _db.Dispose();
 
-    /// <summary>An operator holding a private key that never reaches the server.</summary>
-    private sealed class Operator(string keyId)
+    /// <summary>
+    /// An operator holding a private key that never reaches the server. The curve defaults to
+    /// P-256 because most of these tests are about the quorum rather than the key, and the
+    /// digest follows the curve — signing a P-384 key's requests with SHA-256 is refused, so
+    /// the operator cannot get that pairing wrong on the test's behalf.
+    /// </summary>
+    private sealed class Operator(string keyId, string curve = "P-256")
     {
-        private readonly ECDsa _key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        private readonly ECDsa _key = ECDsa.Create(curve == "P-384"
+            ? ECCurve.NamedCurves.nistP384
+            : ECCurve.NamedCurves.nistP256);
+
+        private HashAlgorithmName Digest =>
+            curve == "P-384" ? HashAlgorithmName.SHA384 : HashAlgorithmName.SHA256;
 
         public string Sign(string payload)
         {
             var signature = _key.SignData(
-                Encoding.UTF8.GetBytes(payload), HashAlgorithmName.SHA256,
+                Encoding.UTF8.GetBytes(payload), Digest,
                 DSASignatureFormat.Rfc3279DerSequence);
 
             return $"{keyId}:{Convert.ToBase64String(signature)}";

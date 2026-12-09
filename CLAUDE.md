@@ -496,6 +496,47 @@ update that omits the flag withdraws it.
 
 **Creating a tenancy requires offline signatures.** Mutating tenant endpoints demand an interactive human administrator plus a quorum of detached ECDSA signatures from keys held off the server. It fails closed when no keys are configured. See `docs/TENANT-PROVISIONING.md`.
 
+**Those signatures are on a curve allowlist, not a key size, and the digest follows the curve.**
+`ProvisioningSignature.Verify` accepted any 256-bit key (`KeySize != 256`) and therefore
+refused P-384 while admitting `secp256k1` and the 256-bit Brainpool curves — a size check
+standing in for a curve check, which stops working the moment a second curve is allowed and
+"256 bits" becomes the suspect property rather than the required one. It now matches curve
+**OIDs** (`Oid.Value`, because the friendly name is not stable across runtimes: .NET 10 here
+reports `ECDSA_P256` where others report `nistP256`), and pairs P-256 with SHA-256 and P-384
+with SHA-384. That pairing is load-bearing: a P-384 key signing SHA-256 is a 192-bit key doing
+128-bit work, which is a migration that reports success without delivering anything.
+
+Both curves are accepted at once because the keys are held offline by separate humans, so the
+rollover is key-by-key and the mixed state is the normal one — `tools/provision-keygen.sh`
+generates P-384, `provision-sign.sh` reads the curve out of the key file and picks the digest
+so a holder never chooses, and there are tests for a mixed quorum at both the authorizer and
+the HTTP layer. The **body** digest inside the canonical payload stays SHA-256 regardless,
+and has to: every signer on one request signs a byte-identical string, so it cannot depend on
+whose key is signing. Moving it means bumping `PIXSMITH-TENANT-PROVISION-v1`.
+
+`Program.cs` logs each enrolled key's curve at startup and warns about any that is unusable.
+That line exists because every failure mode of this control is silent: a key that is
+unparseable or on a refused curve never counts toward the quorum, and since provisioning fails
+closed the symptom is a refusal worded identically to a forged signature — which sends the
+reader to the signing script instead of to the enrolled key.
+
+**The staging proxy's hybrid key exchange is asserted, not assumed.** `PROXY_PQ_GROUP` in
+`staging/start.sh` requires the proxy to negotiate `X25519MLKEM768` over TLS 1.3. nothing in
+`nginx.conf` configures it — OpenSSL 3.5.9 puts that group first in its default list, so the
+nginx 1.30.8 upgrade brought post-quantum key agreement along for free, and a property
+acquired by accident of a default is one that disappears without a word. It is worth holding
+because the threat is retrospective: a classical-only handshake cannot be repaired later the
+way a weak cipher can, since the traffic is already captured. The check reads
+`openssl list -tls-groups` first (an older local client fails inside `SSL_CONF_cmd` without
+sending a byte, which would otherwise look like a server refusal) and asserts the *negotiated*
+group rather than a successful connection, since offering one group and falling back to a
+classical one still connects. Setting `PROXY_PQ_GROUP=` empty skips it, which is what an
+advisory forcing the proxy onto a pre-3.5 OpenSSL would need.
+
+Note what this does **not** cover: TLS 1.2 has no hybrid option at all, so the `ssl_ciphers`
+suites there are classical ECDHE whatever this check says. That is an argument for TLS 1.3
+only, at the cost of old clients — not yet taken.
+
 ### OIDC endpoints
 
 All protocol endpoints live under `ConnectController`:

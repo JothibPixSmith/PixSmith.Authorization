@@ -67,8 +67,16 @@ public sealed class TenantProvisioningTests : IAsyncLifetime
 
             foreach (var (keyId, key) in signers)
             {
+                // The digest follows the curve, as the server requires and as
+                // tools/provision-sign.sh does by reading the key: P-256 signs SHA-256,
+                // P-384 signs SHA-384. Hardcoding SHA-256 here would make every P-384 case
+                // fail for a reason that has nothing to do with what it is testing.
+                var digest = key.KeySize == 384
+                    ? HashAlgorithmName.SHA384
+                    : HashAlgorithmName.SHA256;
+
                 var signature = key.SignData(
-                    Encoding.UTF8.GetBytes(payload), HashAlgorithmName.SHA256,
+                    Encoding.UTF8.GetBytes(payload), digest,
                     DSASignatureFormat.Rfc3279DerSequence);
 
                 request.Headers.Add(ProvisioningSignature.SignatureHeader,
@@ -80,6 +88,25 @@ public sealed class TenantProvisioningTests : IAsyncLifetime
     }
 
     private static string Body(string name) => $"{{\"name\":\"{name}\",\"description\":null}}";
+
+    /// <summary>
+    /// The migration state, end to end over HTTP: one holder has reissued on P-384 and the
+    /// other has not, and the quorum still holds. The server used to refuse a P-384 key
+    /// outright (<c>KeySize != 256</c>), so this is the case that would have failed with a
+    /// signature error and no indication that the curve was the reason.
+    /// </summary>
+    [Fact]
+    public async Task A_quorum_mixing_P256_and_P384_creates_the_tenancy()
+    {
+        var response = await CreateTenantAsync(Body("Mixed Curve Ltd"),
+            (SecurityWebApplicationFactory.KeyAId, _factory.KeyA),
+            (SecurityWebApplicationFactory.KeyCId, _factory.KeyC));
+
+        Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+
+        var created = await response.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal("mixed-curve-ltd", created.GetProperty("slug").GetString());
+    }
 
     [Fact]
     public async Task A_quorum_of_distinct_keys_creates_the_tenancy()

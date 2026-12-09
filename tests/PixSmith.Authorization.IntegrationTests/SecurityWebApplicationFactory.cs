@@ -49,8 +49,17 @@ public sealed class SecurityWebApplicationFactory : WebApplicationFactory<Progra
     /// <summary>Provisioning signing keys. Private halves never leave the test process.</summary>
     public ECDsa KeyA { get; } = ECDsa.Create(ECCurve.NamedCurves.nistP256);
     public ECDsa KeyB { get; } = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+
+    /// <summary>
+    /// A third enrolled key, on P-384 — the curve operator keys are being moved to. Enrolled
+    /// alongside the P-256 pair rather than replacing them, because the mixed state is the one
+    /// a real migration runs in and is therefore the one worth having cover for.
+    /// </summary>
+    public ECDsa KeyC { get; } = ECDsa.Create(ECCurve.NamedCurves.nistP384);
+
     public const string KeyAId = "test-key-a";
     public const string KeyBId = "test-key-b";
+    public const string KeyCId = "test-key-c-p384";
 
     private readonly Dictionary<string, string?> _settings;
 
@@ -103,6 +112,9 @@ public sealed class SecurityWebApplicationFactory : WebApplicationFactory<Progra
                 ["TenantProvisioning:Keys:1:KeyId"] = KeyBId,
                 ["TenantProvisioning:Keys:1:Holder"] = "Test Key B",
                 ["TenantProvisioning:Keys:1:PublicKey"] = Convert.ToBase64String(KeyB.ExportSubjectPublicKeyInfo()),
+                ["TenantProvisioning:Keys:2:KeyId"] = KeyCId,
+                ["TenantProvisioning:Keys:2:Holder"] = "Test Key C",
+                ["TenantProvisioning:Keys:2:PublicKey"] = Convert.ToBase64String(KeyC.ExportSubjectPublicKeyInfo()),
 
                 // The backfill would otherwise sweep every seeded user into a default
                 // tenancy and mask exactly what these tests are checking.
@@ -564,5 +576,6 @@ public sealed class SecurityWebApplicationFactory : WebApplicationFactory<Progra
         _connection.Dispose();
         KeyA.Dispose();
         KeyB.Dispose();
+        KeyC.Dispose();
     }
 }

@@ -76,6 +76,26 @@ copied to the server, committed, emailed, or pasted into chat.
 This writes `ops-alice.key` (private, mode 400 — hers alone) and `ops-alice.pub`, and prints
 the config entry to hand back. Only the public half ever leaves her machine.
 
+**The key is on NIST P-384**, and the server pairs each accepted curve with its own digest:
+
+| Curve | Digest its signatures must use | Status |
+|---|---|---|
+| P-384 (`secp384r1`) | SHA-384 | What `provision-keygen.sh` generates |
+| P-256 (`secp256r1`) | SHA-256 | Still accepted, for holders not yet migrated |
+| anything else | — | Refused, including other 256-bit curves and P-521 |
+
+`provision-sign.sh` reads the curve out of the key file and picks the digest itself, so a
+holder never chooses. A P-384 key signing SHA-256 digests is refused rather than accepted as a
+weaker signature: it would look like a completed migration without being one.
+
+Two notes on the shape of that rule. The check is an allowlist of curve **OIDs**, not a key
+size — until this change it was `KeySize != 256`, which mandated P-256 only as long as nobody
+brought a different 256-bit curve, and which would have accepted a `secp256k1` key as an
+authorization to create a tenancy. And the **body** digest in the canonical payload stays
+SHA-256 for every signer whatever their curve, because all signers on one request must sign a
+byte-identical string; moving it to SHA-384 means bumping the `PIXSMITH-TENANT-PROVISION-v1`
+version string on both sides, which is worth doing once no P-256 key is left.
+
 Hand the private key to its holder the way the threat model demands: on removable media,
 in person, or generated on a hardware token that never exports it. If two "independent"
 signers received their keys over the same Slack thread, you have one key, not two.
@@ -110,6 +130,46 @@ Three keys at a threshold of two is the smallest configuration that is both safe
 
 `Holder` is recorded in the audit log. Make it a person's name, never a team or a role — the
 entire value of this control is that it names individuals who can be asked what they approved.
+
+### 3. Replacing a key, and the move to P-256 → P-384
+
+Both curves are accepted at once precisely so this can happen **one holder at a time**. These
+keys are held offline by separate humans; a migration that required all of them to reissue
+simultaneously would not happen, and refusing P-256 before they had would lock everyone out of
+a control that fails closed — tenancy creation has no other path.
+
+For each holder, in any order and at any pace:
+
+1. The holder runs `./tools/provision-keygen.sh ops-alice-2026 "Alice Nguyen"` on their own
+   machine and hands back the new public half. **Use a new key id**; reusing the old one makes
+   the audit trail ambiguous about which key approved what.
+2. Enrol the new key *alongside* the old one, then confirm the server sees it (below).
+3. Once a request has been signed with the new key, remove the old entry, or set
+   `Disabled: true` on it to keep the id resolvable in audit records.
+
+The server names every key's curve at startup, so there is one place to look for how far the
+migration has got and whether anything is broken:
+
+```
+Tenant provisioning: 3 of 3 enrolled keys can sign (ops-alice=P-384, ops-bob=P-256,
+                     ops-carol=P-256); 2 signatures required.
+Tenant provisioning: 2 key(s) still on P-256 — ops-bob, ops-carol. P-384 is preferred; …
+```
+
+That log is also the only warning you get for a **key that cannot be used at all** — one that
+is unparseable, or on a curve the server refuses. Such a key never counts toward the quorum,
+and because provisioning fails closed the result is a request refused in exactly the words a
+forged signature gets. Without the startup line the obvious suspect is the signing script,
+which is the wrong place to look.
+
+Why P-384 at all: a December 2026 NSA advisory urging an immediate post-quantum transition was
+widely read as implying 256-bit curves are weaker than their advertised 128-bit security, and
+Chrome will distrust P-256 CA keys from 2027-03-15. No attack is public and nothing here is a
+demonstrated break. These are simply the highest-value signatures in the system and the
+cheapest keys in it to replace — and note that P-384 is *not* post-quantum either. It buys
+classical margin while the standards for post-quantum signatures settle; moving to ML-DSA
+later is a third entry in the curve table above, by which time this rollover will have been
+rehearsed.
 
 ---
 

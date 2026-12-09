@@ -46,7 +46,12 @@ public sealed record ProvisioningKey
     /// <summary>Named human who physically holds the private key. Recorded in the audit log.</summary>
     public string Holder { get; set; } = string.Empty;
 
-    /// <summary>ECDSA P-256 public key, PEM ("-----BEGIN PUBLIC KEY-----") or bare base64 SPKI.</summary>
+    /// <summary>
+    /// ECDSA public key on NIST P-384 (preferred) or P-256, PEM ("-----BEGIN PUBLIC KEY-----")
+    /// or bare base64 SPKI. The curve decides the digest its signatures must use — see
+    /// <see cref="ProvisioningSignature.Verify"/>. Both are accepted so a migration can run
+    /// key by key; the startup log names any key still on P-256.
+    /// </summary>
     public string PublicKey { get; set; } = string.Empty;
 
     public bool Disabled { get; set; }

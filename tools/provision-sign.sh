@@ -38,8 +38,21 @@ else
   BODY="$(cat "$BODY_FILE")"
 fi
 
-# Body hash must be over the exact bytes sent on the wire — no trailing newline, no
-# reformatting. Send the request with --data-binary against the same file.
+# The signature digest is decided by the key's curve, not chosen here: the server pairs
+# P-256 with SHA-256 and P-384 with SHA-384, and refuses the other combinations. Signing a
+# P-384 key's requests with SHA-256 would verify nowhere and look like a bad key.
+CURVE="$(openssl pkey -in "$KEY_FILE" -noout -text 2>/dev/null | sed -n 's/^ *NIST CURVE: *//p' | head -1)"
+case "$CURVE" in
+  P-256) DIGEST=sha256 ;;
+  P-384) DIGEST=sha384 ;;
+  "")    echo "Could not read a NIST curve from $KEY_FILE — is it an EC private key?" >&2; exit 1 ;;
+  *)     echo "$KEY_FILE is on $CURVE. The server accepts P-256 and P-384 only." >&2; exit 1 ;;
+esac
+
+# The BODY hash is SHA-256 for every signer regardless of curve, because all signers on one
+# request must sign byte-identical canonical payloads — a per-signer digest would make a
+# mixed-curve quorum impossible. It is part of the v1 canonical format; changing it means
+# bumping the version string on both sides.
 BODY_HASH="$(printf '%s' "$BODY" | openssl dgst -sha256 -hex | awk '{print $NF}')"
 
 # Canonical payload — must match ProvisioningSignature.BuildPayload exactly.
@@ -47,10 +60,11 @@ PAYLOAD="$(printf 'PIXSMITH-TENANT-PROVISION-v1\n%s\n%s\n%s\n%s\n%s' \
   "$METHOD" "$REQ_PATH" "$NONCE" "$TIMESTAMP" "$BODY_HASH")"
 
 SIGNATURE="$(printf '%s' "$PAYLOAD" \
-  | openssl dgst -sha256 -sign "$KEY_FILE" \
+  | openssl dgst "-$DIGEST" -sign "$KEY_FILE" \
   | openssl base64 -A)"
 
 cat <<EOF
+Key curve: $CURVE (signed with ${DIGEST^^})
 Nonce:     $NONCE
 Timestamp: $TIMESTAMP
 

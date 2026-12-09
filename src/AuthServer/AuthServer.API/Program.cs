@@ -158,6 +158,69 @@ using (var scope = app.Services.CreateScope())
 	}
 }
 
+// The provisioning trust anchor, said out loud: how many keys can sign, what curve each one
+// is on, and whether that is enough to meet the quorum. Every failure mode of this control is
+// silent from the outside, because it fails closed — a key that cannot be parsed, is on a
+// curve the server will not accept, or has expired simply does not count, and the request is
+// refused in the same words a forged signature gets. That reads as a signing-script bug and
+// sends the reader to the wrong place.
+//
+// Deliberately a warning and not a startup failure: tenant provisioning being unavailable is
+// not a reason to take the whole authorization server down, and the no-keys state is already
+// a supported one (it is the fail-closed default).
+{
+	var provisioning = app.Services
+		.GetRequiredService<IOptions<PixSmith.Authorization.Services.TenantProvisioningOptions>>()
+		.Value;
+
+	var usable = provisioning.UsableKeys(DateTimeOffset.UtcNow);
+	var curves = usable
+		.Select(key => (key.KeyId, Curve: PixSmith.Authorization.Services
+			.ProvisioningSignature.CurveOf(key.PublicKey)))
+		.ToList();
+
+	// Key ids and curves only. The holder is a named human and this log is not the audit
+	// trail, which records the name where it belongs.
+	var rejected = curves.Where(k => k.Curve is null).Select(k => k.KeyId).ToList();
+	var legacy = curves.Where(k => k.Curve == "P-256").Select(k => k.KeyId).ToList();
+	var signable = curves.Count - rejected.Count;
+
+	app.Logger.LogInformation(
+		"Tenant provisioning: {Signable} of {Enrolled} enrolled keys can sign ({Curves}); "
+		+ "{Required} signatures required.",
+		signable, provisioning.Keys.Count,
+		curves.Count == 0
+			? "none"
+			: string.Join(", ", curves.Select(k => $"{k.KeyId}={k.Curve ?? "unusable"}")),
+		provisioning.RequiredSignatures);
+
+	if (rejected.Count > 0)
+	{
+		app.Logger.LogWarning(
+			"Tenant provisioning: {Count} enrolled key(s) cannot be used and will never count "
+			+ "toward the quorum — {Keys}. Each is unparseable or on a curve this server does "
+			+ "not accept (P-256 and P-384 only).",
+			rejected.Count, string.Join(", ", rejected));
+	}
+
+	if (signable < provisioning.RequiredSignatures)
+	{
+		app.Logger.LogWarning(
+			"Tenant provisioning is unavailable: {Signable} usable key(s) against a quorum of "
+			+ "{Required}. Every mutating tenant request will be refused. This is the intended "
+			+ "fail-closed behaviour when keys are missing, not a bug to work around.",
+			signable, provisioning.RequiredSignatures);
+	}
+
+	if (legacy.Count > 0)
+	{
+		app.Logger.LogWarning(
+			"Tenant provisioning: {Count} key(s) still on P-256 — {Keys}. P-384 is preferred; "
+			+ "see docs/TENANT-PROVISIONING.md for the key-by-key rollover.",
+			legacy.Count, string.Join(", ", legacy));
+	}
+}
+
 // The token lifetimes actually in force, read from the built options rather than from
 // configuration — the options carry OpenIddict's default when nothing configured one, and a
 // line that only printed what was configured would say nothing at all on the deployment where

@@ -179,9 +179,19 @@ curl -X POST https://localhost:7100/api/admin/oidc-apps \
     "grantTypes": ["client_credentials"],
     "scopes": ["myapp.api"],
     "redirectUris": [], "postLogoutRedirectUris": [],
-    "jsonWebKeySet": "{\"keys\":[{\"kty\":\"EC\",\"crv\":\"P-256\",\"kid\":\"2026-09\",\"use\":\"sig\",\"alg\":\"ES256\",\"x\":\"…\",\"y\":\"…\"}]}"
+    "jsonWebKeySet": "{\"keys\":[{\"kty\":\"EC\",\"crv\":\"P-384\",\"kid\":\"2026-09\",\"use\":\"sig\",\"alg\":\"ES384\",\"x\":\"…\",\"y\":\"…\"}]}"
   }'
 ```
+
+**P-384/ES384 rather than P-256/ES256 in that example, deliberately.** Nothing here refuses a
+P-256 key — the server validates the key set's shape and that it carries no private material,
+not its curve — and existing P-256 clients keep working. But a December 2026 NSA advisory
+urging an immediate post-quantum transition was widely read as implying that 256-bit curves
+are weaker than their advertised 128-bit security, and Chrome will distrust P-256 **CA** keys
+from 2027-03-15. No attack is public and none of this is a demonstrated break; the reason to
+prefer the larger curve is simply that a client assertion key is cheap to generate, cheap to
+roll (publish both, move the deployments, re-register with the new one), and this example is
+what gets copied. RSA keys (`RS256`) are unaffected by that reading and remain fine.
 
 `GET /api/admin/oidc-apps` returns the registered keys' `kid`, `kty`, `alg` and `use` under
 `signingKeys`, so you can confirm which key a deployment is on. On update, `jsonWebKeySet`

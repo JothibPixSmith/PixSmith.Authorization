@@ -125,6 +125,19 @@ PROXY_CONTAINER=pixsmith-staging-proxy
 PROXY_IMAGE=docker.io/library/nginx:1.30.8-alpine
 PROXY_MIN_VERSION=1.30.8
 
+# The hybrid key-exchange group the proxy must negotiate over TLS 1.3. This image's OpenSSL
+# (3.5.9) puts X25519MLKEM768 first in its *default* group list, so nginx.conf configures no
+# `ssl_ecdh_curve` and gets post-quantum key agreement anyway -- which is the problem: a
+# property nothing asserts, acquired by accident of a default, is a property that leaves again
+# without a word. It is worth holding onto because the threat is retrospective: traffic
+# captured today is decrypted whenever a quantum computer arrives, so a classical-only
+# handshake cannot be fixed after the fact the way a weak cipher can.
+#
+# Checked, therefore declared. Set it empty to skip the check -- which is what to do if an
+# advisory ever forces the proxy back onto a build older than OpenSSL 3.5, since the check
+# would otherwise stop the stack from starting over a group that build cannot offer.
+PROXY_PQ_GROUP=X25519MLKEM768
+
 # Refresh the floating base images before building. Off (STAGING_PULL_BASE=false) skips the
 # registry round trip, for working offline or pinning a build to exactly what is local.
 PULL_BASE_IMAGES="${STAGING_PULL_BASE:-true}"   # see https://nginx.org/en/security_advisories.html
@@ -785,6 +798,33 @@ for weak in AES128-SHA AES256-SHA AES128-SHA256 ECDHE-RSA-AES128-SHA; do
     [ -z "$got" ] || die "the proxy accepted $weak over TLS 1.2. ssl_ciphers is missing from staging/nginx.conf, or has been widened."
 done
 ok "TLS 1.2 refuses static-RSA and CBC/SHA-1 suites"
+
+# Hybrid post-quantum key exchange over TLS 1.3. Two things this check is careful about:
+#
+# The local openssl has to know the group before its refusal means anything -- an older client
+# fails inside SSL_CONF_cmd without sending a byte, which is indistinguishable from a server
+# that would not negotiate it. `openssl list -tls-groups` answers that without a handshake.
+#
+# And it asserts the *negotiated* group rather than a successful connection. `-groups` replaces
+# the client's whole list, so the server cannot fall back to a classical group -- but it can
+# still negotiate TLS 1.2, which has no hybrid group at all and prints no "Negotiated TLS1.3
+# group" line. An empty answer therefore covers both "no shared group" and "not TLS 1.3",
+# measured: against an s_server offering only X25519 and P-256 this reads back nothing.
+if [ -n "$PROXY_PQ_GROUP" ]; then
+    if ! openssl list -tls-groups 2>/dev/null | tr ':' '\n' | grep -qx "$PROXY_PQ_GROUP"; then
+        warn "this machine's openssl does not implement $PROXY_PQ_GROUP (needs OpenSSL 3.5+), so the hybrid handshake was NOT checked."
+    else
+        pq_group="$(openssl s_client -connect "127.0.0.1:$HTTPS_PORT" \
+            -groups "$PROXY_PQ_GROUP" </dev/null 2>&1 \
+            | sed -n 's/^Negotiated TLS1.3 group: *//p' | head -1 || true)"
+        [ "$pq_group" = "$PROXY_PQ_GROUP" ] \
+            || die "the proxy negotiated '${pq_group:-nothing}' rather than $PROXY_PQ_GROUP over TLS 1.3.
+     Post-quantum key agreement is gone: either the proxy image is older than OpenSSL 3.5, or
+     an ssl_ecdh_curve line in staging/nginx.conf has excluded the hybrid group. Traffic
+     captured now would be decryptable later, which is not something a later fix repairs."
+        ok "TLS 1.3 negotiates $PROXY_PQ_GROUP (hybrid ML-KEM key agreement)"
+    fi
+fi
 
 # CR-22. A short access-token lifetime is only useful if it is the one the server is actually
 # issuing against, and the way that goes wrong is silent: the variable is set, the container
