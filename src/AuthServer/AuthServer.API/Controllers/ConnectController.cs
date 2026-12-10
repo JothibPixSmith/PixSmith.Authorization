@@ -1,5 +1,6 @@
 ﻿using Microsoft.AspNetCore;
 using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Antiforgery;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.RateLimiting;
@@ -9,6 +10,7 @@ using Microsoft.AspNetCore.Mvc;
 using OpenIddict.Abstractions;
 using OpenIddict.Server.AspNetCore;
 using PixSmith.Authorization.Services;
+using PixSmith.Authorization.Infrastructure.OpenIddict;
 using PixSmith.Authorization.Services.Interfaces;
 using System.Security.Claims;
 using static OpenIddict.Abstractions.OpenIddictConstants;
@@ -18,6 +20,8 @@ namespace PixSmith.Authorization.API.Controllers;
 [ApiExplorerSettings(IgnoreApi = true)]
 public sealed class ConnectController(
 	IConnectService connectService,
+	IConsentService consentService,
+	IAntiforgery antiforgery,
 	Microsoft.Extensions.Options.IOptions<RefreshTokenOptions> refreshTokens,
 	TimeProvider clock) : Controller
 {
@@ -62,10 +66,138 @@ public sealed class ConnectController(
 			}), OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
 		}
 
+		// ── CR-23: consent (ASVS 5.0 10.7.1, 10.7.2) ────────────────────────────
+		// Up to here the endpoint checked the session and the company and signed straight in,
+		// so every client received a code without the user ever being asked. What happens now
+		// depends on the client's consent type and the request's prompt; the table lives in
+		// ConsentPolicy.
+		//
+		// Note the order: the company check above runs first, and runs again on the POST leg
+		// because this method *is* the POST leg. A user must not be shown a consent page for
+		// access the tenancy policy would refuse anyway — and acceptance must not be a way
+		// around a membership revoked between the two requests.
+
+		var subject = user.Id.ToString();
+
+		var evaluation = await consentService.EvaluateAsync(
+			request.ClientId!, subject, request.GetScopes(),
+			promptNone: request.HasPromptValue(PromptValues.None),
+			promptConsent: request.HasPromptValue(PromptValues.Consent));
+
+		if (evaluation.Outcome == ConsentOutcome.ConsentRequired)
+		{
+			// prompt=none means "do not interact with the user" (OIDC Core §3.1.2.6), so the
+			// one thing that may not happen here is a page. Also the answer for a client whose
+			// consent is recorded externally and has none stored: this server may neither ask
+			// on another's behalf nor assume.
+			return Forbid(new AuthenticationProperties(new Dictionary<string, string?>
+			{
+				[OpenIddictServerAspNetCoreConstants.Properties.Error] = Errors.ConsentRequired,
+				[OpenIddictServerAspNetCoreConstants.Properties.ErrorDescription] =
+					"The user has not consented to this request and could not be asked.",
+			}), OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
+		}
+
+		var authorizationId = evaluation.AuthorizationId;
+
+		if (evaluation.Outcome == ConsentOutcome.Prompt)
+		{
+			// A POST carrying the consent field is the answer to the page below. Anything else
+			// — including a legitimate form_post authorization request — is a request that has
+			// not been answered yet, so it gets the page.
+			if (!TryReadConsentDecision(out var accepted))
+			{
+				return View("Consent", BuildConsentModel(evaluation, user.Email, decision.Context?.Name));
+			}
+
+			// Antiforgery is validated here rather than with [ValidateAntiForgeryToken] on the
+			// action: POST /connect/authorize is also a protocol request (form_post
+			// authorization requests, OAuth 2.0 Form Post Response Mode), and those carry no
+			// token. Validating the attribute's way would refuse them. So only the consent
+			// branch is checked — the branch that is a state change driven by a form.
+			try
+			{
+				await antiforgery.ValidateRequestAsync(HttpContext);
+			}
+			catch (AntiforgeryValidationException)
+			{
+				// Not redirected to the client: the request is not established as the user's,
+				// so there is nobody to answer on their behalf.
+				return BadRequest(new ProblemDetails
+				{
+					Title = "The consent form has expired.",
+					Detail = "Start the sign-in again from the application.",
+					Status = StatusCodes.Status400BadRequest,
+				});
+			}
+
+			if (!accepted)
+			{
+				// A denial is an answer, and the client is told so with its own state attached
+				// (RFC 6749 §4.1.2.1) rather than left waiting on a redirect that never comes.
+				return Forbid(new AuthenticationProperties(new Dictionary<string, string?>
+				{
+					[OpenIddictServerAspNetCoreConstants.Properties.Error] = Errors.AccessDenied,
+					[OpenIddictServerAspNetCoreConstants.Properties.ErrorDescription] =
+						"The user denied the request.",
+				}), OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
+			}
+
+			// Accepted. The scopes recorded are the ones OpenIddict just validated against this
+			// client's permissions on *this* request, not the ones the page was rendered with:
+			// an edited form can only ask for less, or for something the client was already
+			// permitted to ask for.
+			authorizationId = await consentService.GrantAsync(
+				request.ClientId!, subject, request.GetScopes()) ?? authorizationId;
+		}
+
 		var identity = await connectService.BuildIdentityAsync(
 			user, request.GetScopes(), request.ClientId, decision.Context);
+
+		// Attaching the authorization is what ties the issued code to the stored consent, so
+		// revoking the authorization later revokes the tokens that came from it.
+		if (!string.IsNullOrEmpty(authorizationId))
+			identity.SetAuthorizationId(authorizationId);
+
 		return SignIn(new ClaimsPrincipal(identity), OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
 	}
+
+	/// <summary>
+	/// Reads the consent page's answer. Returns false when this request is not an answer to it
+	/// at all. Anything other than "accept" counts as a refusal: a decision this consequential
+	/// is not inferred from a value nobody recognises.
+	/// </summary>
+	private bool TryReadConsentDecision(out bool accepted)
+	{
+		accepted = false;
+
+		if (!HttpMethods.IsPost(Request.Method) || !Request.HasFormContentType) return false;
+		if (!Request.Form.TryGetValue("consent", out var value)) return false;
+
+		accepted = string.Equals(value.ToString(), "accept", StringComparison.Ordinal);
+		return true;
+	}
+
+	private ConsentModel BuildConsentModel(
+		ConsentEvaluation evaluation, string? userName, string? organizationName) =>
+		new()
+		{
+			DisplayName = evaluation.Prompt.DisplayName,
+			ClientId = evaluation.Prompt.ClientId,
+			Scopes = evaluation.Prompt.Scopes,
+			UserName = userName,
+			OrganizationName = organizationName,
+			// Re-posted verbatim so the POST is a complete authorization request. The consent
+			// field is added by the button, and the antiforgery token by the view; nothing else
+			// is invented here, so a parameter this server does not know about (a client's own
+			// extension, acr_values, login_hint) survives the round trip instead of being
+			// quietly dropped between the two legs.
+			Parameters = (Request.HasFormContentType ? Request.Form.ToList() : Request.Query.ToList())
+				.Where(p => !string.Equals(p.Key, "consent", StringComparison.Ordinal)
+					&& !p.Key.StartsWith("__", StringComparison.Ordinal))
+				.SelectMany(p => p.Value.Select(v => new KeyValuePair<string, string>(p.Key, v ?? string.Empty)))
+				.ToList(),
+		};
 
 	// ─── Token Endpoint ───────────────────────────────────────────────────────
 

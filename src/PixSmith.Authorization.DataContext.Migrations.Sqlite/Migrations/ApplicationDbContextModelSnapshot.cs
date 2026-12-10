@@ -15,7 +15,7 @@ namespace PixSmith.Authorization.DataContext.Migrations.Sqlite
         protected override void BuildModel(ModelBuilder modelBuilder)
         {
 #pragma warning disable 612, 618
-            modelBuilder.HasAnnotation("ProductVersion", "10.0.15");
+            modelBuilder.HasAnnotation("ProductVersion", "10.0.16");
 
             modelBuilder.Entity("Microsoft.AspNetCore.Identity.IdentityRole<System.Guid>", b =>
                 {
@@ -651,9 +651,6 @@ namespace PixSmith.Authorization.DataContext.Migrations.Sqlite
                     b.Property<string>("RedirectUrisJson")
                         .IsRequired()
                         .HasColumnType("TEXT");
-
-                    b.Property<bool>("RequireConsent")
-                        .HasColumnType("INTEGER");
 
                     b.Property<bool>("RequirePkce")
                         .HasColumnType("INTEGER");

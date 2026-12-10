@@ -66,7 +66,6 @@ public sealed class OAuthClientRepository(ApplicationDbContext context) : IOAuth
             logoUri:                               reg.LogoUri,
             clientType:                            Enum.Parse<ClientType>(reg.ClientType, ignoreCase: true),
             isActive:                              reg.IsActive,
-            requireConsent:                        reg.RequireConsent,
             requirePkce:                           reg.RequirePkce,
             allowOfflineAccess:                    reg.AllowOfflineAccess,
             accessTokenLifetimeSeconds:            reg.AccessTokenLifetimeSeconds,
@@ -89,7 +88,6 @@ public sealed class OAuthClientRepository(ApplicationDbContext context) : IOAuth
         LogoUri                             = client.LogoUri,
         ClientType                          = client.ClientType.ToString(),
         IsActive                            = client.IsActive,
-        RequireConsent                      = client.RequireConsent,
         RequirePkce                         = client.RequirePkce,
         AllowOfflineAccess                  = client.AllowOfflineAccess,
         AccessTokenLifetimeSeconds          = client.AccessTokenLifetimeSeconds,
@@ -111,7 +109,6 @@ public sealed class OAuthClientRepository(ApplicationDbContext context) : IOAuth
         reg.LogoUri                             = client.LogoUri;
         reg.ClientType                          = client.ClientType.ToString();
         reg.IsActive                            = client.IsActive;
-        reg.RequireConsent                      = client.RequireConsent;
         reg.RequirePkce                         = client.RequirePkce;
         reg.AllowOfflineAccess                  = client.AllowOfflineAccess;
         reg.AccessTokenLifetimeSeconds          = client.AccessTokenLifetimeSeconds;

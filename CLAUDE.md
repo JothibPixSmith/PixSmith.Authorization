@@ -359,10 +359,17 @@ so the number the user is told and the number the provider enforces cannot drift
 is independent of invalidation: the security stamp still kills a link on any password change,
 which is what makes it single-use.
 
-**The login page executes no JavaScript.** It is served with
-`default-src 'none'; style-src 'self'; …` and its styles come from `/css/auth.css` in the API's
-own `wwwroot`, not a CDN. If you add a utility class to a view, add the rule to that file — there
-is no build step. The Blazor admin UI still loads Tailwind from a CDN, so its CSP is looser.
+**The login page executes no JavaScript, and nor does the consent page.** Both are served with
+`default-src 'none'; style-src 'self'; …`. `/connect/authorize` gets its own copy of that
+policy for one reason: `form-action` cannot be `'self'` there, because the same endpoint
+answers a `form_post` authorization request with a self-submitting form POSTing the code to the
+*client's* redirect URI, and those are per client and known only at request time. It is
+`'self' https:`, which keeps both forms working and still refuses a plaintext destination.
+
+Their styles come from `/css/auth.css` in the API's own `wwwroot`, not a CDN. If you add a
+utility class to a view, add the rule to that file — there is no build step, which is why the
+consent page's markup sticks to the utilities already there plus the handful CR-23 added. The
+Blazor admin UI still loads Tailwind from a CDN, so its CSP is looser.
 
 **There is no password grant.** It was removed: a pen test flagged it, and its only users were
 the admin UI (now authorization code + PKCE) and the provisioning scripts. Those now use the
@@ -491,6 +498,77 @@ logout. Introspection is the other direction — asking about tokens the caller 
 it is opt-in per client (`AllowIntrospection`) and refused for public clients, which have no
 credentials for an endpoint that authenticates its caller. Note that, like `PkceExempt`, an
 update that omits the flag withdraws it.
+
+**The user is asked before a client gets a code, and an unset consent type means "ask".**
+`/connect/authorize` used to check the session and the company and redirect with a code —
+every client, every time, nobody asked (ASVS 5.0 10.7.1). Each OpenIddict application now
+carries a `ConsentType` and `ConsentPolicy.Decide` is the whole table: `implicit` never asks,
+`explicit` asks once and remembers through a permanent authorization, `systematic` asks every
+time and stores nothing (storing it would turn "ask every time" into "ask once"), and
+`external` may neither ask nor assume, so with nothing stored it can only be refused.
+`prompt=consent` is checked **before** the stored authorization or the parameter is decoration;
+`prompt=none` is answered `consent_required` and never with a page, which is what a silent
+renewal in a hidden iframe needs. An unset type reads as `explicit`, so applications
+registered before this start asking rather than start being trusted — every path that creates
+one now sets it outright, so the fallback only covers history.
+
+`implicit` on a *public* client is the case 10.7.1 is about: no credential, so anything that
+can reach the redirect URI can claim to be that client. It is allowed rather than refused
+because `blazor-client` is exactly that and prompting an administrator to consent to the site
+they are signed in to teaches people to click through consent pages — so it is audited when
+configured, warned about in `OidcAppService`, and named by the seeder's startup report. The
+one thing it must not be is invisible.
+
+**Two things about the consent page.** It posts back to `POST /connect/authorize`, which is
+also a protocol route (form_post authorization requests carry no antiforgery token), so
+`[ValidateAntiForgeryToken]` on the action would refuse those — antiforgery is validated
+inside the consent branch only, and a missing token gets a 400 that is *not* redirected to the
+client, since the request is not established as the user's. And the POST re-posts every
+original parameter as hidden fields rather than correlating with remembered state, so it is a
+complete authorization request: OpenIddict re-validates the client, redirect URI and scope
+permissions, and the controller re-runs both the consent evaluation and the company check. A
+hand-edited form can therefore only ask for less, or for something the client was already
+permitted — a scope it holds no permission for is refused with a 400 before the consent code
+runs. The denial path matters as much as the acceptance: anything other than `accept` is read
+as a refusal, and a refusal stores nothing, so the next request asks again.
+
+**Response modes are allowlisted per client, in `Properties`, because OpenIddict has no such
+permission.** It has response-*type* permissions, a server-wide mode list and a per-client PAR
+requirement, none of which answer ASVS 5.0 10.4.12. So `ResponseModePolicy` keeps the list
+under `pixsmith:response_modes` and `ResponseModeEnforcement` — a `ValidateAuthorizationRequestContext`
+handler ordered late, after the client is resolved — refuses anything else with
+`invalid_request`. The load-bearing detail is that it compares the **effective** mode, not the
+parameter: `response_mode` is optional and defaults from the response type, so comparing the
+raw value would wave through every request that omits it, which is most of them including the
+Blazor client and the whole integration suite. Absent allowlist means unrestricted, not
+"nothing allowed" — narrowing every existing application to `query` on first deployment would
+break clients with an error that explains nothing — and the seeder names what is left
+unrestricted. A corrupt stored value is read the same way, since a restriction nobody can
+parse must not become a denial of service against the client it protects.
+
+Measured, with a control run: OpenIddict 7.5.0 answers a rejected authorization *request* with
+a direct 400, not a redirect, so no code and no error reach the client through any mode —
+stricter than the requirement, and not this code's doing. An earlier draft rewrote
+`context.Request.ResponseMode` onto a permitted mode first, with a comment explaining why that
+was load-bearing; the control run showed it changed nothing and it was removed. If a future
+OpenIddict starts redirecting validation errors the channel would come from the attacker-chosen
+value again, which is what `ResponseModeTests.The_refusal_is_not_delivered_through_the_refused_mode`
+notices.
+
+**Omitting either field on an update narrows, never widens.** `PUT /api/admin/oidc-apps/{id}`
+replaces the registration, so a call without `consentType` asks for `explicit` and one without
+`responseModes` asks for `["query"]` — the same way `PkceExempt` and `AllowIntrospection`
+already behave. That is why the Blazor admin UI sends both on every save, populated from the
+application's current values: editing a display name must not quietly make the admin UI start
+prompting.
+
+**`OAuthClient.RequireConsent` is gone rather than mapped onto any of this.** It looked like
+the obvious single source of truth and was never read by anything: the whole
+`OAuthClientRegistration` registry is written by `/api/admin/clients` and never reaches
+OpenIddict, so a consent flag there could not have made the authorization endpoint ask anybody
+anything. Mapping it would have implied a control that cannot work. Removed end to end, with a
+`DropColumn` migration in both provider projects — the scaffolded "may result in the loss of
+data" warning is true of the column and false of anything that depended on it.
 
 **Administering the server needs both the `Admin` role and the `admin` scope.** Neither alone: the role without the scope lets any token an administrator holds administer, the scope without the role lets a machine client administer with no human involved.
 

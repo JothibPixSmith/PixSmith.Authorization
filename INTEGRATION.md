@@ -100,7 +100,9 @@ curl -X POST https://localhost:7100/api/admin/oidc-apps \
     "redirectUris": ["https://myapp.local/signin-oidc"],
     "postLogoutRedirectUris": ["https://myapp.local/signout-callback-oidc"],
     "scopes": ["openid", "profile", "email", "roles", "offline_access", "myapp.api"],
-    "grantTypes": ["authorization_code", "refresh_token"]
+    "grantTypes": ["authorization_code", "refresh_token"],
+    "consentType": "explicit",
+    "responseModes": ["query"]
   }'
 ```
 
@@ -116,6 +118,52 @@ Pick the client type by where the code runs:
 PKCE is enforced automatically for public clients using the authorization code flow, and `RequireProofKeyForCodeExchange()` is set server-wide.
 
 Redirect URIs are matched exactly, including scheme, port, and trailing slash.
+
+### Consent: your users will see a page the first time
+
+`consentType` decides whether the server asks the user before issuing a code for your
+client. It is the field most likely to surprise you during your first sign-in, because the
+default is to ask:
+
+| `consentType` | What the user sees |
+|---|---|
+| `explicit` *(default)* | A consent page the first time, then nothing — the grant is remembered until it is revoked or the scopes widen |
+| `systematic` | The consent page on every sign-in |
+| `implicit` | Nothing, ever. For first-party applications only |
+| `external` | Nothing — and nothing is issued either, unless a grant is already recorded. Use only if consent lives in another system |
+
+Three things worth knowing before you pick:
+
+- **Omitting the field on an update puts it back to `explicit`.** `PUT /api/admin/oidc-apps/{clientId}`
+  replaces the registration, so a call that leaves `consentType` out is a call asking for the
+  default. The admin UI sends the current value for exactly this reason.
+- **`prompt=consent` forces the page**, stored grant or not; `prompt=none` never shows one and
+  answers `consent_required` instead, which is what a silent renewal in a hidden iframe needs
+  to handle.
+- **Asking for a scope the user has not granted asks again.** A stored grant covers the scopes
+  it was given for, so adding `myapp.reports` to your request produces a fresh consent page
+  rather than a silent upgrade.
+
+If your client is first-party — same organisation, same people, registered by you — `implicit`
+is reasonable and is what this server's own admin UI uses. For anything a third party operates,
+`explicit` is the point of the control (ASVS 5.0 10.7.1): a public client holds no credential,
+so anything that can reach its redirect URI can claim to be it, and the user's consent is the
+only thing standing between that and a token.
+
+### `responseModes`: list only the mode you use
+
+`responseModes` is the allowlist of `response_mode` values your client may ask for
+(ASVS 5.0 10.4.12). It defaults to `["query"]`, which is what an ordinary authorization-code
+client uses, and anything else is refused with `invalid_request` — including a request that
+omits `response_mode` entirely, since the effective mode is then derived from the response type
+and checked the same way.
+
+Add `form_post` only if your client actually receives the callback as a POST. `fragment` is
+accepted but has no use in the code flow: it hands the code to whatever script is running on
+the redirect page and leaves it in `document.location`.
+
+As with `consentType`, omitting `responseModes` on an update narrows the client back to
+`["query"]`. Omission always moves towards the restriction, never away from it.
 
 ### Register one client per deployment, not one per application
 

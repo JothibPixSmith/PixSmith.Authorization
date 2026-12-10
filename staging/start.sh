@@ -288,9 +288,13 @@ health_of() {
         || true
 }
 
-command -v docker  >/dev/null 2>&1 || die "docker is not on PATH."
-command -v openssl >/dev/null 2>&1 || die "openssl is required to generate the staging secrets."
-$ENGINE info >/dev/null 2>&1 || die "the Docker daemon is not reachable. Is it running?"
+# "$ENGINE", not a hardcoded docker: this line read `command -v docker` while the script
+# defaults to podman, so a podman-only machine was told "docker is not on PATH" before
+# anything else ran — the one engine the script is documented to use being the one it refused
+# to start with.
+command -v "$ENGINE" >/dev/null 2>&1 || die "$ENGINE is not on PATH (CONTAINER_ENGINE selects the engine)."
+command -v openssl   >/dev/null 2>&1 || die "openssl is required to generate the staging secrets."
+$ENGINE info >/dev/null 2>&1 || die "$ENGINE is not reachable. Is it running?"
 
 # ── 1. Secrets ───────────────────────────────────────────────────────────────
 

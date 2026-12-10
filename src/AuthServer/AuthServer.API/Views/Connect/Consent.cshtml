@@ -1,0 +1,89 @@
+@model ConsentModel
+@{
+    ViewData["Title"] = "Allow access";
+}
+
+@*
+    The consent page (CR-23 / ASVS 5.0 10.7.1, 10.7.2).
+
+    No JavaScript: these pages are served with `default-src 'none'; style-src 'self'`, and the
+    styles come from /css/auth.css in this project's own wwwroot. There is no build step, so a
+    utility class used here has to exist in that file.
+
+    Two things about the form. @Html.AntiForgeryToken() is written out explicitly because the
+    form tag helper does not inject one for a form with a literal action attribute — and this
+    one needs the literal action, since it posts back to the protocol endpoint. And the whole
+    original authorization request is re-posted as hidden fields, so the POST is a complete
+    authorization request that OpenIddict validates from scratch rather than a decision the
+    server has to correlate with remembered state.
+*@
+
+<div class="bg-white border border-gray-200 rounded-2xl shadow-sm p-8 w-full max-w-md space-y-6">
+
+    <div class="text-center space-y-1">
+        <div class="text-4xl">🔐</div>
+        <h1 class="text-2xl font-bold text-gray-800">Allow access?</h1>
+        <p class="text-sm text-gray-500">
+            <span class="font-semibold text-gray-700">@Model.DisplayName</span>
+            wants to use your account.
+        </p>
+        <p class="text-xs text-gray-400 font-mono">@Model.ClientId</p>
+    </div>
+
+    @if (Model.UserName is not null || Model.OrganizationName is not null)
+    {
+        <div class="bg-gray-50 border border-gray-200 rounded-lg px-4 py-3 text-sm text-gray-700 space-y-1">
+            @if (Model.UserName is not null)
+            {
+                <p><span class="font-medium">Signed in as:</span> @Model.UserName</p>
+            }
+            @if (Model.OrganizationName is not null)
+            {
+                @* The same account can belong to several companies, and this grant applies to
+                   one of them. Saying which is the difference between consenting and guessing. *@
+                <p><span class="font-medium">Company:</span> @Model.OrganizationName</p>
+            }
+        </div>
+    }
+
+    <div class="space-y-2">
+        <p class="text-sm font-medium text-gray-700">This will let it:</p>
+        <ul class="list-none m-0 pl-0 space-y-3">
+            @foreach (var scope in Model.Scopes)
+            {
+                <li class="text-sm text-gray-700">
+                    <span class="block font-medium">@scope.Title</span>
+                    @if (!string.IsNullOrWhiteSpace(scope.Detail))
+                    {
+                        <span class="block text-gray-500">@scope.Detail</span>
+                    }
+                    <span class="block text-xs text-gray-400 font-mono">@scope.Scope</span>
+                </li>
+            }
+        </ul>
+    </div>
+
+    <form method="post" action="/connect/authorize" class="space-y-3">
+        @Html.AntiForgeryToken()
+        @foreach (var parameter in Model.Parameters)
+        {
+            <input type="hidden" name="@parameter.Key" value="@parameter.Value" />
+        }
+
+        @* Which button was pressed is read from the submit button's own name. Deny is a
+           deliberate answer, not a missing one: it returns access_denied to the client with
+           its state, so the application can say the user said no instead of hanging. *@
+        <button type="submit" name="consent" value="accept"
+                class="w-full bg-blue-600 hover:bg-blue-700 text-white font-semibold py-2.5 px-4 rounded-lg transition">
+            Allow
+        </button>
+        <button type="submit" name="consent" value="deny"
+                class="w-full bg-gray-100 hover:bg-gray-200 text-gray-700 font-semibold py-2.5 px-4 rounded-lg transition">
+            No, don't allow
+        </button>
+    </form>
+
+    <p class="text-center text-xs text-gray-500 border-t border-gray-200 pt-2">
+        You can revoke this at any time by signing out everywhere.
+    </p>
+</div>

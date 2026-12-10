@@ -4,6 +4,7 @@ using Microsoft.AspNetCore.DataProtection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
+using OpenIddict.Server;
 using OpenIddict.Validation.AspNetCore;
 using PixSmith.Authorization.DataContext;
 using PixSmith.Authorization.Repositories;
@@ -319,6 +320,19 @@ public static class InfrastructureServiceExtensions
 				// stops the same knob being used to lengthen them.
 				Security.TokenLifetimes.Configure(options, configuration);
 
+				// ── CR-23: per-client response_mode allowlist (ASVS 5.0 10.4.12) ──────
+				// OpenIddict has no per-client response-mode permission — only server-wide
+				// mode support and per-client *response type* permissions — so the allowlist
+				// lives in the application's Properties and is enforced here. The order puts
+				// it after OpenIddict's own validation handlers: the client has to be
+				// resolved before a per-client allowlist can be read, and the redirect URI
+				// has to be validated before any error may be sent to it.
+				options.AddEventHandler<OpenIddictServerEvents.ValidateAuthorizationRequestContext>(
+					builder => builder
+						.UseScopedHandler<ResponseModeEnforcement>()
+						.SetOrder(int.MaxValue - 100_000)
+						.SetType(OpenIddictServerHandlerType.Custom));
+
 				var aspNetCore = options.UseAspNetCore()
 					.EnableAuthorizationEndpointPassthrough()
 					.EnableTokenEndpointPassthrough()
@@ -454,6 +468,7 @@ public static class InfrastructureServiceExtensions
 		services.AddTransient<ITenantContextResolver, TenantContextResolver>();
 		services.AddTransient<ITenantAccessPolicy, TenantAccessPolicy>();
 		services.AddTransient<IConnectService, ConnectService>();
+		services.AddTransient<IConsentService, ConsentService>();
 		services.AddTransient<IOAuthClientService, OAuthClientService>();
 		services.AddTransient<ITenantService, TenantService>();
 		services.AddScoped<IOidcAppService, OidcAppService>();

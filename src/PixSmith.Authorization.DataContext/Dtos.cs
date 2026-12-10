@@ -92,7 +92,6 @@ public sealed record CreateOAuthClientRequest(
 	IList<string> RedirectUris,
 	IList<string> AllowedScopes,
 	IList<string> AllowedGrantTypes,
-	bool RequireConsent = false,
 	bool AllowOfflineAccess = true);
 
 public sealed record CreateOAuthClientResponse(
@@ -104,7 +103,6 @@ public sealed record CreateOAuthClientResponse(
 public sealed record UpdateOAuthClientRequest(
 	string DisplayName,
 	string? Description,
-	bool RequireConsent,
 	bool AllowOfflineAccess,
 	int AccessTokenLifetimeSeconds,
 	int IdentityTokenLifetimeSeconds);
@@ -156,7 +154,20 @@ public sealed record OidcAppDto(
     /// True when the client may use the authorization code grant without PKCE. Only ever true
     /// for a conformance-test client on a server that allows it; see PkcePolicy.
     /// </summary>
-    bool PkceExempt = false);
+    bool PkceExempt = false,
+    /// <summary>
+    /// How the user is asked to consent: explicit (ask once, remember), systematic (ask every
+    /// time), implicit (never ask — first-party applications only), or external (consent is
+    /// recorded elsewhere). Null means nothing was stored, which the authorization endpoint
+    /// reads as explicit. See ConsentPolicy.
+    /// </summary>
+    string? ConsentType = null,
+    /// <summary>
+    /// The response modes this client may use. Null means no allowlist is stored and every
+    /// server-supported mode is accepted — the state applications registered before CR-23 are
+    /// in. See ResponseModePolicy.
+    /// </summary>
+    IReadOnlyList<string>? ResponseModes = null);
 
 /// <summary>
 /// A public signing key registered for client assertions. Only the identifying metadata is
@@ -192,7 +203,25 @@ public sealed record CreateOidcAppRequest(
     /// opt-in and only for confidential clients — introspection authenticates the caller.
     /// Revocation is granted unconditionally and needs no flag.
     /// </summary>
-    bool AllowIntrospection = false);
+        bool AllowIntrospection = false,
+    /// <summary>
+    /// How the user is asked to consent to this application (ASVS 5.0 10.7.1). Omitted means
+    /// 'explicit': asked once, then remembered. 'systematic' asks on every authorization
+    /// request; 'implicit' never asks and is for first-party applications only — it is audited
+    /// and named in the startup log when the client is also public, since a public client
+    /// cannot prove which application it is. 'external' means consent is recorded outside this
+    /// server, so a request with nothing stored is refused rather than prompted. See
+    /// ConsentPolicy.
+    /// </summary>
+    string? ConsentType = null,
+    /// <summary>
+    /// The response modes this client may use, e.g. ["query"] (ASVS 5.0 10.4.12). Omitted
+    /// means ["query"], the code flow's own default — so the other modes stop being available
+    /// by accident rather than a working client being narrowed. An empty array is read the
+    /// same way: a client allowed no mode could never sign anybody in, which is far more
+    /// likely to be an accident than a request. See ResponseModePolicy.
+    /// </summary>
+    List<string>? ResponseModes = null);
 
 public sealed record UpdateOidcAppRequest(
     string? DisplayName,
@@ -215,7 +244,18 @@ public sealed record UpdateOidcAppRequest(
     /// Same rules as on create, and likewise not "keep what is there": an update that omits it
     /// withdraws introspection. Losing that authority by accident is safe; keeping it is not.
     /// </summary>
-    bool AllowIntrospection = false);
+        bool AllowIntrospection = false,
+    /// <summary>
+    /// Same values as on create, and likewise not "keep what is there": an update that omits
+    /// it puts consent back to 'explicit'. Omission moves towards asking the user, never away
+    /// from it, which is the safe direction to drift in.
+    /// </summary>
+    string? ConsentType = null,
+    /// <summary>
+    /// Same as on create, with the same omission rule: leaving it out narrows the client back
+    /// to ["query"] rather than keeping a wider allowlist nobody restated.
+    /// </summary>
+    List<string>? ResponseModes = null);
 
 // ─── Admin Dashboard ───────────────────────────────────────────────────────
 

@@ -17,7 +17,7 @@ namespace PixSmith.Authorization.DataContext.Migrations.Postgres.Migrations
         {
 #pragma warning disable 612, 618
             modelBuilder
-                .HasAnnotation("ProductVersion", "10.0.15")
+                .HasAnnotation("ProductVersion", "10.0.16")
                 .HasAnnotation("Relational:MaxIdentifierLength", 63);
 
             NpgsqlModelBuilderExtensions.UseIdentityByDefaultColumns(modelBuilder);
@@ -660,9 +660,6 @@ namespace PixSmith.Authorization.DataContext.Migrations.Postgres.Migrations
                     b.Property<string>("RedirectUrisJson")
                         .IsRequired()
                         .HasColumnType("text");
-
-                    b.Property<bool>("RequireConsent")
-                        .HasColumnType("boolean");
 
                     b.Property<bool>("RequirePkce")
                         .HasColumnType("boolean");

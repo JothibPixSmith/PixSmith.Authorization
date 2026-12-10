@@ -45,6 +45,15 @@ public sealed class OpenIddictSeeder(IServiceProvider serviceProvider, IConfigur
 			ClientId = blazorClientId,
 			ClientType = OpenIddictConstants.ClientTypes.Public,
 			DisplayName = "Blazor WASM Client",
+			// ── CR-23 ──────────────────────────────────────────────────────────
+			// Implicit: this is the server's own administration UI, served from the server's
+			// own origin, so asking the administrator to consent to the server reading their
+			// profile is a dialog with no decision in it. It is the one case where implicit
+			// consent on a *public* client is intended (ASVS 10.7.1 wants consent for
+			// third-party clients); OidcAppService logs and audits the combination whenever
+			// anyone configures it through the admin API, because for any other client it is
+			// a client that cannot prove which application it is and is never asked.
+			ConsentType = OpenIddictConstants.ConsentTypes.Implicit,
 			RedirectUris =
 			{
 				new Uri($"{blazorBase}/authentication/login-callback"),
@@ -75,6 +84,12 @@ public sealed class OpenIddictSeeder(IServiceProvider serviceProvider, IConfigur
 			}
 		};
 
+		// The authorization code arrives in the query string and nothing else is permitted
+		// (ASVS 10.4.12): the client is a browser application reading the callback URL, so
+		// form_post would be a mode it never uses and fragment would put the code where the
+		// browser logs and the Referer header can see it.
+		ResponseModePolicy.Apply(blazorDescriptor, [OpenIddictConstants.ResponseModes.Query]);
+
 		// The PKCE requirement above is what enforces PKCE for this client: there is no
 		// server-wide switch any more (see PkcePolicy). Every seeded authorization-code
 		// client must carry it.
@@ -101,6 +116,12 @@ public sealed class OpenIddictSeeder(IServiceProvider serviceProvider, IConfigur
 			// Public: a CLI on an operator's machine cannot keep a secret.
 			ClientType = OpenIddictConstants.ClientTypes.Public,
 			DisplayName = "Provisioning CLI",
+			// Device flow: the user approves at /connect/verify, which is its own page and
+			// names the client and the scopes there. This client holds no authorization
+			// endpoint permission, so the consent flow in ConnectController.Authorize is
+			// never reached for it; the value is set so the record says what it is rather
+			// than leaving a reader to work out that it does not apply.
+			ConsentType = OpenIddictConstants.ConsentTypes.Explicit,
 			Permissions =
 			{
 				OpenIddictConstants.Permissions.Endpoints.DeviceAuthorization,
@@ -146,6 +167,10 @@ public sealed class OpenIddictSeeder(IServiceProvider serviceProvider, IConfigur
 				ClientSecret = m2mSecret,
 				ClientType = OpenIddictConstants.ClientTypes.Confidential,
 				DisplayName = "Machine-to-Machine Client",
+				// Client credentials: there is no user in the flow, so there is nobody to ask.
+				// Implicit states that plainly, and this client has no authorization endpoint
+				// permission either way.
+				ConsentType = OpenIddictConstants.ConsentTypes.Implicit,
 				Permissions =
 				{
 					OpenIddictConstants.Permissions.Endpoints.Token,
@@ -170,6 +195,68 @@ public sealed class OpenIddictSeeder(IServiceProvider serviceProvider, IConfigur
 		if (exemptionsAllowed)
 			logger?.LogWarning("{Setting} is on: clients flagged PKCE-exempt may use the code grant without PKCE.",
 				PkcePolicy.AllowExemptClientsKey);
+
+		// ─── Consent and response-mode report (CR-23) ──────────────────────
+		// Both controls fail quietly in the direction of permissiveness, and neither is
+		// visible from outside: a client with implicit consent looks exactly like one whose
+		// user happened to have consented already, and a client with no response-mode
+		// allowlist looks exactly like one whose allowlist happens to permit what it asked
+		// for. The admin API sets both on everything it creates and the descriptors above set
+		// them on everything seeded, so anything named here is an application registered
+		// before CR-23 — which is the only state where either is unset, and the only state
+		// where somebody has to decide what it should be.
+		await ReportConsentAsync(manager, logger, cancellationToken);
+	}
+
+	private static async Task ReportConsentAsync(
+		IOpenIddictApplicationManager manager,
+		ILogger<OpenIddictSeeder>? logger,
+		CancellationToken ct)
+	{
+		if (logger is null) return;
+
+		var neverPrompts = new List<string>();
+		var unrestrictedModes = new List<string>();
+
+		await foreach (var application in manager.ListAsync(cancellationToken: ct))
+		{
+			var clientId = await manager.GetClientIdAsync(application, ct) ?? "(no client id)";
+			var clientType = await manager.GetClientTypeAsync(application, ct);
+			var consentType = await manager.GetConsentTypeAsync(application, ct);
+
+			if (ConsentPolicy.IsUnassuredClientWithoutConsent(clientType, consentType))
+				neverPrompts.Add(clientId);
+
+			// Only applications that can reach the authorization endpoint at all: a
+			// client-credentials or device-flow client has no response mode to restrict, so
+			// naming it here would be noise that trains the reader to skip the line.
+			var permissions = await manager.GetPermissionsAsync(application, ct);
+			if (permissions.Contains(OpenIddictConstants.Permissions.Endpoints.Authorization)
+				&& ResponseModePolicy.Read(await manager.GetPropertiesAsync(application, ct)) is null)
+			{
+				unrestrictedModes.Add(clientId);
+			}
+		}
+
+		if (neverPrompts.Count > 0)
+		{
+			logger.LogWarning(
+				"Consent: {Count} public client(s) never prompt the user — {Clients}. A public "
+				+ "client cannot prove which application it is, so ASVS 5.0 10.7.1 asks for an "
+				+ "explicit prompt; this is intended only for first-party applications such as "
+				+ "this server's own admin UI.",
+				neverPrompts.Count, string.Join(", ", neverPrompts));
+		}
+
+		if (unrestrictedModes.Count > 0)
+		{
+			logger.LogWarning(
+				"Response modes: {Count} client(s) using the authorization endpoint have no "
+				+ "response_mode allowlist and may use any mode the server supports — "
+				+ "{Clients}. Registered before CR-23; set responseModes through "
+				+ "/api/admin/oidc-apps to restrict them (ASVS 5.0 10.4.12).",
+				unrestrictedModes.Count, string.Join(", ", unrestrictedModes));
+		}
 	}
 
 	public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;

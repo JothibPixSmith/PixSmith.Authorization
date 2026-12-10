@@ -84,6 +84,50 @@
                     </div>
                 </div>
 
+                @* ── CR-23 ───────────────────────────────────────────────────────────
+                   Both are sent on every update, not only when changed: the server reads an
+                   omitted value as a request for the default, so leaving them out of an edit
+                   would put consent back to "explicit" and narrow the response modes to
+                   "query" behind the administrator's back. *@
+                <div>
+                    <label class="text-sm font-medium text-gray-700">User Consent</label>
+                    <select @bind="_form.ConsentType" class="mt-1 block w-full border border-gray-300 rounded-md px-3 py-2 text-sm">
+                        <option value="explicit">Explicit — ask once, then remember</option>
+                        <option value="systematic">Systematic — ask on every sign-in</option>
+                        <option value="implicit">Implicit — never ask (first-party apps only)</option>
+                        <option value="external">External — consent is recorded elsewhere</option>
+                    </select>
+                    @if (_form.ConsentType == "implicit" && _form.ClientType == "public")
+                    {
+                        <p class="text-xs text-amber-700 bg-amber-50 px-2 py-1 rounded mt-1">
+                            A public client cannot prove which application it is, and this one
+                            will never ask the user. Intended only for first-party
+                            applications; it is recorded in the audit log and named at startup.
+                        </p>
+                    }
+                </div>
+
+                <div>
+                    <p class="text-sm font-medium text-gray-700 mb-2">Response Modes</p>
+                    <div class="flex flex-wrap gap-3">
+                        @foreach (var mode in _allResponseModes)
+                        {
+                            var captured = mode;
+                            <label class="flex items-center gap-2 text-sm text-gray-600">
+                                <input type="checkbox"
+                                       checked="@_form.ResponseModes.Contains(captured)"
+                                       @onchange="e => ToggleList(_form.ResponseModes, captured, (bool)e.Value!)" />
+                                @captured
+                            </label>
+                        }
+                    </div>
+                    <p class="text-xs text-gray-500 mt-1">
+                        How the authorization code is returned. Leave this at <code>query</code>
+                        unless the application actually uses another mode — every mode left
+                        available is one an attacker can ask for.
+                    </p>
+                </div>
+
                 <div>
                     <p class="text-sm font-medium text-gray-700 mb-1">Redirect URIs</p>
                     <div class="flex gap-2">
@@ -274,6 +318,10 @@
     private static readonly string[] _allScopes =
         ["openid", "profile", "email", "roles", "offline_access", "api", "admin"];
 
+    // The three the server can grant. JARM's signed-response modes are deliberately absent:
+    // nothing here signs response parameters, and the server refuses them (ResponseModePolicy).
+    private static readonly string[] _allResponseModes = ["query", "form_post", "fragment"];
+
     private List<OidcAppModel> _apps = [];
     private bool _loading = true;
     private bool _showCreate;
@@ -315,6 +363,14 @@
             PostLogoutRedirectUris = [.. app.PostLogoutRedirectUris],
             Scopes = [.. app.Scopes],
             GrantTypes = [.. app.GrantTypes],
+            ConsentType = app.ConsentType ?? "explicit",
+            // Null means the application has no allowlist stored and may use any mode. There
+            // is no checkbox state for "unrestricted", so the form offers the three and saving
+            // the dialog restricts the application — which is the intended direction, but it
+            // happens on save rather than silently, and the boxes show what it would become.
+            ResponseModes = app.ResponseModes is { Count: > 0 }
+                ? [.. app.ResponseModes]
+                : [.. _allResponseModes],
         };
         _newRedirectUri = string.Empty;
         _newLogoutUri = string.Empty;
@@ -345,6 +401,8 @@
                     PostLogoutRedirectUris = _form.PostLogoutRedirectUris,
                     Scopes = _form.Scopes,
                     GrantTypes = _form.GrantTypes,
+                    ConsentType = _form.ConsentType,
+                    ResponseModes = _form.ResponseModes,
                 };
                 await OidcApi.UpdateAppAsync(_editing.ClientId, update);
             }

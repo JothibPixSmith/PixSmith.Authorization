@@ -224,7 +224,13 @@ public sealed record OidcAppModel(
     List<string> RedirectUris,
     List<string> PostLogoutRedirectUris,
     List<string> Permissions,
-    List<string> Requirements)
+    List<string> Requirements,
+    // CR-23. ConsentType is never null from the server — it reports the value the
+    // authorization endpoint will use, so an application registered before CR-23 reads
+    // "explicit". ResponseModes *is* null for such an application, and null means every mode
+    // the server supports rather than none.
+    string? ConsentType = null,
+    List<string>? ResponseModes = null)
 {
     public List<string> GrantTypes => Permissions
         .Where(p => p.StartsWith("gt:"))
@@ -249,6 +255,20 @@ public sealed class CreateOidcAppFormModel
     public List<string> PostLogoutRedirectUris { get; set; } = [];
     public List<string> Scopes { get; set; } = ["openid", "profile", "email"];
     public List<string> GrantTypes { get; set; } = ["authorization_code", "refresh_token"];
+
+    /// <summary>
+    /// Defaults to <c>explicit</c>: ask the user once, then remember. <c>implicit</c> never
+    /// asks and is meant for first-party applications only — a public client configured that
+    /// way is audited and named in the server's startup log.
+    /// </summary>
+    public string ConsentType { get; set; } = "explicit";
+
+    /// <summary>
+    /// The response modes this client may use. <c>query</c> alone is the default and what an
+    /// ordinary code-flow client needs; <c>form_post</c> and <c>fragment</c> are added only
+    /// when the application actually uses them (ASVS 5.0 10.4.12).
+    /// </summary>
+    public List<string> ResponseModes { get; set; } = ["query"];
 }
 
 public sealed class UpdateOidcAppFormModel
@@ -258,6 +278,17 @@ public sealed class UpdateOidcAppFormModel
     public List<string> PostLogoutRedirectUris { get; set; } = [];
     public List<string> Scopes { get; set; } = [];
     public List<string> GrantTypes { get; set; } = [];
+
+    /// <summary>
+    /// Sent on every update, because the server reads an omitted value as a request for the
+    /// default — editing an application's display name would otherwise put its consent type
+    /// back to <c>explicit</c> and narrow its response modes to <c>query</c>, silently. The
+    /// edit form is populated from the application's current values for that reason.
+    /// </summary>
+    public string ConsentType { get; set; } = "explicit";
+
+    /// <inheritdoc cref="ConsentType"/>
+    public List<string> ResponseModes { get; set; } = ["query"];
 }
 
 public interface IOidcAppApiService
@@ -288,6 +319,8 @@ public sealed class OidcAppApiService(HttpClient http) : IOidcAppApiService
             model.PostLogoutRedirectUris,
             model.Scopes,
             model.GrantTypes,
+            model.ConsentType,
+            model.ResponseModes,
         });
         response.EnsureSuccessStatusCode();
         return await response.Content.ReadFromJsonAsync<OidcAppModel>()
@@ -302,6 +335,8 @@ public sealed class OidcAppApiService(HttpClient http) : IOidcAppApiService
             model.PostLogoutRedirectUris,
             model.Scopes,
             model.GrantTypes,
+            model.ConsentType,
+            model.ResponseModes,
         }).AsTask();
 
     public Task DeleteAppAsync(string clientId) =>

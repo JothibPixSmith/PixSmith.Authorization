@@ -208,7 +208,12 @@ public class OAuthClientRegistration
     public string? LogoUri { get; set; }
     public string ClientType { get; set; } = "Confidential";
     public bool IsActive { get; set; } = true;
-    public bool RequireConsent { get; set; }
+
+    // RequireConsent used to sit here and was dropped in CR-23. It was never read: this whole
+    // registry is written by /api/admin/clients and never reaches OpenIddict, so a flag here
+    // could not have made the authorization endpoint ask anybody anything. Consent is a
+    // property of the OpenIddict application (ConsentType, set by OidcAppService and enforced
+    // in ConnectController.Authorize) — one source of truth, and the one the server reads.
     public bool RequirePkce { get; set; }
     public bool AllowOfflineAccess { get; set; } = true;
     public int AccessTokenLifetimeSeconds { get; set; } = 3600;

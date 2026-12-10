@@ -217,9 +217,16 @@ public sealed class SecurityWebApplicationFactory : WebApplicationFactory<Progra
         await subscriptions.AddAsync(TenantApplication.Create(tenantId, clientId));
     }
 
+    /// <param name="consentType">
+    /// Defaults to the production default, <c>explicit</c>, so every test driving the redirect
+    /// flow goes through the consent page added in CR-23 — the driver clicks Allow, which is
+    /// what a user does. Defaulting to <c>implicit</c> here would have been easier and would
+    /// have left the consent page untested by everything except the tests written for it.
+    /// </param>
     public async Task RegisterClientAsync(
         string clientId, string[] grantTypes, string[] scopes,
-        string? clientSecret = null, bool confidential = false)
+        string? clientSecret = null, bool confidential = false,
+        string consentType = ConsentTypes.Explicit)
     {
         using var scope = Services.CreateScope();
         var apps = scope.ServiceProvider.GetRequiredService<IOpenIddictApplicationManager>();
@@ -230,6 +237,7 @@ public sealed class SecurityWebApplicationFactory : WebApplicationFactory<Progra
             ClientSecret = clientSecret,
             DisplayName = clientId,
             ClientType = confidential ? ClientTypes.Confidential : ClientTypes.Public,
+            ConsentType = consentType,
             Permissions = { Permissions.Endpoints.Token },
         };
 
@@ -260,7 +268,8 @@ public sealed class SecurityWebApplicationFactory : WebApplicationFactory<Progra
     /// </summary>
     public async Task<(bool Succeeded, string Error)> CreateOidcAppAsync(
         string clientId, string[] grantTypes, string[] scopes, bool confidential = false,
-        bool allowIntrospection = false)
+        bool allowIntrospection = false, string? consentType = null,
+        List<string>? responseModes = null)
     {
         using var scope = Services.CreateScope();
         var apps = scope.ServiceProvider
@@ -276,7 +285,9 @@ public sealed class SecurityWebApplicationFactory : WebApplicationFactory<Progra
             Scopes: [.. scopes],
             GrantTypes: [.. grantTypes],
             PkceExempt: false,
-            AllowIntrospection: allowIntrospection));
+            AllowIntrospection: allowIntrospection,
+            ConsentType: consentType,
+            ResponseModes: responseModes));
 
         return (result.IsSuccess, result.Error ?? string.Empty);
     }
@@ -364,7 +375,7 @@ public sealed class SecurityWebApplicationFactory : WebApplicationFactory<Progra
     /// register their real redirect URIs, and OpenIddict rejects any other, so the test URI
     /// has to be added rather than assumed.
     /// </summary>
-    private async Task EnsureRedirectUriAsync(string clientId)
+    public async Task EnsureRedirectUriAsync(string clientId)
     {
         using var scope = Services.CreateScope();
         var apps = scope.ServiceProvider.GetRequiredService<IOpenIddictApplicationManager>();
@@ -480,11 +491,14 @@ public sealed class SecurityWebApplicationFactory : WebApplicationFactory<Progra
             new("code_verifier", authorized.Verifier),
         ]));
 
-    private async Task<AuthorizedCode> AuthorizeForCodeAsync(
-        string clientId, string email, string scope, string? organization = null)
+    /// <summary>
+    /// A cookie-keeping client signed in at the server's own login page — the state a browser
+    /// is in when it arrives at <c>/connect/authorize</c>. Public so a test can drive the
+    /// authorization request itself and look at what comes back, which is the only way to
+    /// assert anything about the consent page.
+    /// </summary>
+    public async Task<HttpClient> SignInBrowserAsync(string email)
     {
-        await EnsureRedirectUriAsync(clientId);
-
         // https, for the same reason CreateApiClient uses it: the host enforces transport
         // security outside Development, and the protocol endpoints refuse plain HTTP.
         var client = CreateClient(new WebApplicationFactoryClientOptions
@@ -494,7 +508,6 @@ public sealed class SecurityWebApplicationFactory : WebApplicationFactory<Progra
             HandleCookies = true,
         });
 
-        // ── Sign in (sets the shared Identity cookie) ────────────────────────
         var form = await client.GetAsync("/Account/Login");
         form.EnsureSuccessStatusCode();
         var html = await form.Content.ReadAsStringAsync();
@@ -519,6 +532,44 @@ public sealed class SecurityWebApplicationFactory : WebApplicationFactory<Progra
                 + "the credentials or the login page changed.");
         }
 
+        return client;
+    }
+
+    /// <summary>
+    /// A PKCE verifier and its S256 challenge, for a test building its own authorization
+    /// request. Every authorization-code client here requires PKCE, so there is no shorter
+    /// way to make a valid request.
+    /// </summary>
+    public static (string Verifier, string Challenge) CreatePkcePair()
+    {
+        var verifier = Convert.ToBase64String(RandomNumberGenerator.GetBytes(48))
+            .TrimEnd('=').Replace('+', '-').Replace('/', '_');
+        var challenge = Convert.ToBase64String(SHA256.HashData(Encoding.ASCII.GetBytes(verifier)))
+            .TrimEnd('=').Replace('+', '-').Replace('/', '_');
+        return (verifier, challenge);
+    }
+
+    /// <summary>
+    /// Submits a consent page the way a browser would. Public for the consent tests, which
+    /// render the page themselves to assert what it says before answering it.
+    /// </summary>
+    public static Task<HttpResponseMessage> SubmitConsentAsync(
+        HttpClient client, HttpResponseMessage page, bool accept) =>
+        AnswerConsentAsync(client, page, accept);
+
+    /// <param name="consent">
+    /// What to do if the consent page appears: true clicks Allow, false clicks "No, don't
+    /// allow". A test that wants to observe the page itself should drive the request directly
+    /// rather than through here.
+    /// </param>
+    private async Task<AuthorizedCode> AuthorizeForCodeAsync(
+        string clientId, string email, string scope, string? organization = null,
+        bool consent = true)
+    {
+        await EnsureRedirectUriAsync(clientId);
+
+        var client = await SignInBrowserAsync(email);
+
         // ── Authorization request ────────────────────────────────────────────
         var verifier = Convert.ToBase64String(RandomNumberGenerator.GetBytes(48))
             .TrimEnd('=').Replace('+', '-').Replace('/', '_');
@@ -534,6 +585,14 @@ public sealed class SecurityWebApplicationFactory : WebApplicationFactory<Progra
             + (organization is null ? "" : $"&organization={Uri.EscapeDataString(organization)}");
 
         var authorized = await client.GetAsync(authorize);
+
+        // ── Consent (CR-23) ──────────────────────────────────────────────────
+        // A client whose consent type is explicit or systematic answers the authorization
+        // request with a page, not a redirect. A real user clicks Allow, so the driver does
+        // too — otherwise every flow test would have to configure its client to skip consent
+        // and none of them would exercise the production default.
+        if (authorized.StatusCode == System.Net.HttpStatusCode.OK)
+            authorized = await AnswerConsentAsync(client, authorized, accept: consent);
 
         if (authorized.StatusCode != System.Net.HttpStatusCode.Found)
         {
@@ -566,6 +625,42 @@ public sealed class SecurityWebApplicationFactory : WebApplicationFactory<Progra
                 $"authorize did not return a code: {location.Query}");
 
         return new AuthorizedCode(client, clientId, redirectUri, code, verifier);
+    }
+
+    /// <summary>
+    /// Submits the consent form the way a browser would: every hidden field re-posted, the
+    /// antiforgery token included, and the chosen button's value as <c>consent</c>. Parsing
+    /// the rendered HTML rather than rebuilding the request from what the test knows is
+    /// deliberate — it is what makes the page's own hidden fields part of what is asserted.
+    /// </summary>
+    private static async Task<HttpResponseMessage> AnswerConsentAsync(
+        HttpClient client, HttpResponseMessage page, bool accept)
+    {
+        var html = await page.Content.ReadAsStringAsync();
+
+        if (!html.Contains("action=\"/connect/authorize\"", StringComparison.Ordinal))
+        {
+            throw new InvalidOperationException(
+                "/connect/authorize returned a page that is not the consent form: " + html);
+        }
+
+        var fields = System.Text.RegularExpressions.Regex.Matches(
+                html, "<input[^>]*type=\"hidden\"[^>]*>")
+            .Select(m => m.Value)
+            .Concat(System.Text.RegularExpressions.Regex.Matches(
+                html, "<input name=\"__RequestVerificationToken\"[^>]*>").Select(m => m.Value))
+            .Distinct(StringComparer.Ordinal)
+            .Select(tag => (
+                Name: System.Text.RegularExpressions.Regex.Match(tag, "name=\"([^\"]+)\"").Groups[1].Value,
+                Value: System.Text.RegularExpressions.Regex.Match(tag, "value=\"([^\"]*)\"").Groups[1].Value))
+            .Where(f => f.Name.Length > 0)
+            .Select(f => new KeyValuePair<string, string>(
+                f.Name, System.Net.WebUtility.HtmlDecode(f.Value)))
+            .ToList();
+
+        fields.Add(new KeyValuePair<string, string>("consent", accept ? "accept" : "deny"));
+
+        return await client.PostAsync("/connect/authorize", new FormUrlEncodedContent(fields));
     }
 
     protected override void Dispose(bool disposing)

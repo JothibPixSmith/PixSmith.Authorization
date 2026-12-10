@@ -18,9 +18,13 @@
       <PrivateAssets>all</PrivateAssets>
     </PackageReference>
 
-    <!-- Transitive pin for NU1903: Microsoft.Data.Sqlite still resolves a vulnerable
-         SQLitePCLRaw bundle. Drop once it pulls a patched version itself. -->
-    <PackageReference Include="SQLitePCLRaw.bundle_e_sqlite3" Version="2.1.13" />
+    <!-- Transitive pin for NU1903: Microsoft.Data.Sqlite resolved a vulnerable SQLitePCLRaw
+         bundle. Floated across the 2.1 patch stream rather than fixed at the version that
+         first carried the fix: EF Core floats on 10.*, and once it started requiring 2.1.14 a
+         fixed pin below that became a *downgrade* (NU1605), which fails the build with
+         Warning-As-Error and reads as nothing to do with security. Floating keeps the floor
+         and cannot be overtaken. -->
+    <PackageReference Include="SQLitePCLRaw.bundle_e_sqlite3" Version="2.1.*" />
   </ItemGroup>
 
 </Project>

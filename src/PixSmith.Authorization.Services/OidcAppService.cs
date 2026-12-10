@@ -55,10 +55,16 @@ public sealed class OidcAppService(
             var introspection = CheckIntrospection(request.AllowIntrospection, request.ClientType);
             if (!introspection.IsSuccess) return Result<OidcAppDto>.Failure(introspection.Error!);
 
+            if (!ConsentPolicy.TryNormalize(request.ConsentType, out var consentType, out var consentError))
+                return Result<OidcAppDto>.Failure(consentError!);
+
+            if (!ResponseModePolicy.TryNormalize(request.ResponseModes, out var responseModes, out var modeError))
+                return Result<OidcAppDto>.Failure(modeError!);
+
             var descriptor = BuildDescriptor(
                 request.ClientId, request.ClientSecret, request.DisplayName, request.ClientType,
                 request.RedirectUris, request.PostLogoutRedirectUris, request.Scopes, request.GrantTypes,
-                request.PkceExempt, request.AllowIntrospection);
+                request.PkceExempt, request.AllowIntrospection, consentType, responseModes);
 
             if (!string.IsNullOrWhiteSpace(request.JsonWebKeySet))
             {
@@ -68,6 +74,7 @@ public sealed class OidcAppService(
 
             var app = await manager.CreateAsync(descriptor, ct);
             if (request.PkceExempt) await RecordExemptionAsync(request.ClientId, ct);
+            await RecordImplicitConsentAsync(request.ClientId, request.ClientType, consentType, ct);
             return Result<OidcAppDto>.Success(await ToDtoAsync(app, ct));
         }
         catch (Exception ex)
@@ -111,10 +118,16 @@ public sealed class OidcAppService(
             var introspection = CheckIntrospection(request.AllowIntrospection, existing);
             if (!introspection.IsSuccess) return Result.Failure(introspection.Error!);
 
+            if (!ConsentPolicy.TryNormalize(request.ConsentType, out var consentType, out var consentError))
+                return Result.Failure(consentError!);
+
+            if (!ResponseModePolicy.TryNormalize(request.ResponseModes, out var responseModes, out var modeError))
+                return Result.Failure(modeError!);
+
             var descriptor = BuildDescriptor(
                 clientId, preservedSecret, request.DisplayName, existing,
                 request.RedirectUris, request.PostLogoutRedirectUris, request.Scopes, request.GrantTypes,
-                request.PkceExempt, request.AllowIntrospection);
+                request.PkceExempt, request.AllowIntrospection, consentType, responseModes);
 
             // Public keys, unlike the secret, really can be read back — so "omitted means keep
             // what is registered" is honestly implementable here rather than a polite fiction.
@@ -131,6 +144,8 @@ public sealed class OidcAppService(
             await manager.UpdateAsync(app, descriptor, ct);
             if (request.PkceExempt && !PkcePolicy.IsFlaggedExempt(current.Settings))
                 await RecordExemptionAsync(clientId, ct);
+            if (!string.Equals(current.ConsentType, consentType, StringComparison.OrdinalIgnoreCase))
+                await RecordImplicitConsentAsync(clientId, existing, consentType, ct);
             return Result.Success();
         }
         catch (Exception ex)
@@ -191,6 +206,35 @@ public sealed class OidcAppService(
             return Result.Failure("A PKCE exemption only applies to a client using the authorization_code grant.");
 
         return Result.Success();
+    }
+
+    /// <summary>
+    /// A client that never asks for consent is a decision worth a record, and one that is also
+    /// public is the case ASVS 5.0 10.7.1 names outright: the client's identity cannot be
+    /// assured, so the standard says always prompt. It is allowed here — the server's own admin
+    /// UI is exactly that, first-party and same-origin — but it is allowed *visibly*, which is
+    /// the difference between a judgement and a hole. Nothing is recorded for the ordinary
+    /// consent types; an audit entry that fires on every create says nothing.
+    /// </summary>
+    private async Task RecordImplicitConsentAsync(
+        string clientId, string clientType, string consentType, CancellationToken ct)
+    {
+        if (!string.Equals(consentType, OpenIddictConstants.ConsentTypes.Implicit,
+                StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        if (ConsentPolicy.IsUnassuredClientWithoutConsent(clientType, consentType))
+        {
+            logger.LogWarning(
+                "OIDC application {ClientId} is a public client with implicit consent: users are "
+                + "never asked, and a public client cannot prove which application it is "
+                + "(ASVS 10.7.1). Intended only for first-party applications.", clientId);
+        }
+
+        await audit.RecordAsync("oidc-app.consent.implicit",
+            $"Client '{clientId}' ({clientType}) never prompts for consent.", ct);
     }
 
     private async Task RecordExemptionAsync(string clientId, CancellationToken ct)
@@ -314,7 +358,13 @@ public sealed class OidcAppService(
         return new OidcAppDto(clientId, displayName, clientType, redirectUris, postLogoutUris,
             permissions, requirements, signingKeys,
             PkceExempt: PkcePolicy.UsesAuthorizationCode(permissions)
-                && !requirements.Contains(OpenIddictConstants.Requirements.Features.ProofKeyForCodeExchange));
+                && !requirements.Contains(OpenIddictConstants.Requirements.Features.ProofKeyForCodeExchange),
+            // An application stored before CR-23 carries neither. Report what the authorization
+            // endpoint will actually do with it rather than null: consent falls back to
+            // 'explicit', and an absent allowlist means every mode is permitted — which is the
+            // one of the two answers a reader is likely to get wrong.
+            ConsentType: await manager.GetConsentTypeAsync(app, ct) ?? ConsentPolicy.Default,
+            ResponseModes: ResponseModePolicy.Read(descriptor.Properties));
     }
 
     /// <summary>
@@ -373,7 +423,7 @@ public sealed class OidcAppService(
         string clientId, string? clientSecret, string? displayName, string clientType,
         List<string> redirectUris, List<string> postLogoutUris,
         List<string> scopes, List<string> grantTypes, bool pkceExempt,
-        bool allowIntrospection)
+        bool allowIntrospection, string consentType, string[] responseModes)
     {
         var descriptor = new OpenIddictApplicationDescriptor
         {
@@ -381,7 +431,19 @@ public sealed class OidcAppService(
             ClientSecret = clientSecret,
             DisplayName = displayName,
             ClientType = clientType,
+
+            // ── CR-23 ───────────────────────────────────────────────────────
+            // Set on every application, never left null. The authorization endpoint reads an
+            // unset consent type as 'explicit', so leaving it out would work — but it would
+            // leave the answer to "does this client ask for consent?" in a fallback rather
+            // than in the record, which is where somebody auditing it will look.
+            ConsentType = consentType,
         };
+
+        // The response modes this client may use (ASVS 10.4.12). Kept in Properties because
+        // OpenIddict has no per-client response-mode permission; enforced by
+        // ResponseModeEnforcement. See ResponseModePolicy.
+        ResponseModePolicy.Apply(descriptor, responseModes);
 
         descriptor.Permissions.Add(OpenIddictConstants.Permissions.Endpoints.Token);
 

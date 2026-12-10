@@ -71,7 +71,7 @@ public sealed class OAuthClientService : IOAuthClientService
 		if (client is null) return Result.Failure("Client not found");
 
 		client.Update(request.DisplayName, request.Description, null,
-			request.RequireConsent, request.AllowOfflineAccess,
+			request.AllowOfflineAccess,
 			request.AccessTokenLifetimeSeconds, request.IdentityTokenLifetimeSeconds);
 
 		await repository.UpdateAsync(client, ct);
