@@ -143,6 +143,12 @@ Three things worth knowing before you pick:
 - **Asking for a scope the user has not granted asks again.** A stored grant covers the scopes
   it was given for, so adding `myapp.reports` to your request produces a fresh consent page
   rather than a silent upgrade.
+- **The answer is bound to the request.** The consent page carries a sealed copy of your
+  authorization request, and a POST whose parameters differ from it is refused with a 400 —
+  nothing is redirected back to you. This should never affect a client: you do not take part
+  in the second leg at all, your user's browser does. It means a page left open for more than
+  15 minutes has to be started again, which your users will see as the sign-in simply
+  restarting.
 
 If your client is first-party — same organisation, same people, registered by you — `implicit`
 is reasonable and is what this server's own admin UI uses. For anything a third party operates,

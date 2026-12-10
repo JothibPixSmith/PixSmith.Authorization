@@ -526,11 +526,51 @@ inside the consent branch only, and a missing token gets a 400 that is *not* red
 client, since the request is not established as the user's. And the POST re-posts every
 original parameter as hidden fields rather than correlating with remembered state, so it is a
 complete authorization request: OpenIddict re-validates the client, redirect URI and scope
-permissions, and the controller re-runs both the consent evaluation and the company check. A
-hand-edited form can therefore only ask for less, or for something the client was already
-permitted — a scope it holds no permission for is refused with a 400 before the consent code
-runs. The denial path matters as much as the acceptance: anything other than `accept` is read
-as a refusal, and a refusal stores nothing, so the next request asks again.
+permissions, and the controller re-runs both the consent evaluation and the company check. The
+denial path matters as much as the acceptance: anything other than `accept` is read as a
+refusal, and a refusal stores nothing, so the next request asks again.
+
+**What the consent page is answered with is sealed, because re-validating the POST does not
+bind it.** CR-23 argued that re-validation plus the antiforgery token made a hand-edited form
+uninteresting, since it "can only ask for less, or for something the client was already
+permitted". The second half of that sentence *is* the vulnerability, and CR-24 is the fix.
+Re-validation proves the POST is a request the client could legitimately have made; it says
+nothing about whether it is the request the page was rendered for. **The antiforgery token
+does not close the gap either: it is bound to the session, not to the form** — the same token
+appears on every page the user is served, so it cannot tell one of their own pages from
+another. A page rendered for `scope=openid` resubmitted as `scope=openid api` passed every
+check and stored a permanent grant for a scope whose only line on screen was "Confirm who you
+are".
+
+So the page also carries `ConsentTicket`: the request's parameters plus the signed-in subject,
+canonicalized and sealed with Data Protection under a purpose of its own, with a 15-minute
+expiry. On the POST it is unsealed, the submitted parameters are canonicalized again, and any
+difference is refused with a 400 that is not redirected anywhere; the granted scopes are read
+back out of the ticket, so the page and the grant cannot disagree. Four details are
+load-bearing:
+
+- **The canonical form is length-prefixed, not delimited.** With `a=1&b=2` as the encoding, a
+  single parameter `a` whose value is `1&b=2` canonicalizes identically — and values are
+  attacker-chosen, so that is a forged field boundary. It is sorted (a browser's field order
+  must not refuse a legitimate answer) and keeps duplicates (collapsing them would let a
+  second `scope` be smuggled past a comparison that reads only one).
+- **It covers every parameter, not just `scope`.** `redirect_uri` decides where the code is
+  delivered and a client may register several, so swapping one registered URI for another
+  passes OpenIddict's check; `code_challenge` decides who can redeem the code. Neither needs a
+  scope change.
+- **The subject is sealed in**, under a key no OAuth parameter can have (`sub:bound` — a
+  parameter name cannot contain a colon), so one user's page cannot be answered in another's
+  session with that session's own antiforgery token.
+- **Deny is checked *before* the ticket.** Refusing is always allowed, and a page gone stale
+  must not leave the client waiting on a redirect because the user said no.
+
+Data Protection rather than a server-side table: nothing here is worth a row, a cleanup sweep
+and a second place for state to go stale. The cost is that a ticket is only as good as the key
+ring, which this server already persists for the Identity cookie and the reset tokens
+(`DataProtection:KeyPath`) — a deployment that gets that wrong has larger problems. A ticket
+sealed under a key that has gone is refused and the user starts again, the same outcome as a
+stale page. The lifetime is a constant rather than configuration: there is no
+deployment-shaped reason to differ, and a window that can be widened by configuration will be.
 
 **Response modes are allowlisted per client, in `Properties`, because OpenIddict has no such
 permission.** It has response-*type* permissions, a server-wide mode list and a per-client PAR

@@ -1,6 +1,7 @@
 ﻿using Microsoft.AspNetCore;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Antiforgery;
+using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.RateLimiting;
@@ -22,6 +23,8 @@ public sealed class ConnectController(
 	IConnectService connectService,
 	IConsentService consentService,
 	IAntiforgery antiforgery,
+	IDataProtectionProvider dataProtection,
+	ILogger<ConnectController> logger,
 	Microsoft.Extensions.Options.IOptions<RefreshTokenOptions> refreshTokens,
 	TimeProvider clock) : Controller
 {
@@ -100,6 +103,10 @@ public sealed class ConnectController(
 
 		var authorizationId = evaluation.AuthorizationId;
 
+		// Set only on the leg that answers a consent page; null everywhere else, where the
+		// request's own scopes are the scopes (nobody was asked, or the grant is stored).
+		string[]? consentedScopes = null;
+
 		if (evaluation.Outcome == ConsentOutcome.Prompt)
 		{
 			// A POST carrying the consent field is the answer to the page below. Anything else
@@ -107,7 +114,8 @@ public sealed class ConnectController(
 			// not been answered yet, so it gets the page.
 			if (!TryReadConsentDecision(out var accepted))
 			{
-				return View("Consent", BuildConsentModel(evaluation, user.Email, decision.Context?.Name));
+				return View("Consent", BuildConsentModel(
+					evaluation, subject, user.Email, decision.Context?.Name));
 			}
 
 			// Antiforgery is validated here rather than with [ValidateAntiForgeryToken] on the
@@ -135,6 +143,8 @@ public sealed class ConnectController(
 			{
 				// A denial is an answer, and the client is told so with its own state attached
 				// (RFC 6749 §4.1.2.1) rather than left waiting on a redirect that never comes.
+				// Deliberately before the ticket check: refusing is always allowed, and a
+				// stale page must not leave the client hanging when the user said no.
 				return Forbid(new AuthenticationProperties(new Dictionary<string, string?>
 				{
 					[OpenIddictServerAspNetCoreConstants.Properties.Error] = Errors.AccessDenied,
@@ -143,16 +153,38 @@ public sealed class ConnectController(
 				}), OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
 			}
 
-			// Accepted. The scopes recorded are the ones OpenIddict just validated against this
-			// client's permissions on *this* request, not the ones the page was rendered with:
-			// an edited form can only ask for less, or for something the client was already
-			// permitted to ask for.
+			// ── CR-24 ───────────────────────────────────────────────────────
+			// Accepted — but accepted to *what*? Everything checked so far says the POST is a
+			// request this client could legitimately have made; nothing yet says it is the
+			// request the page was rendered for. The ticket does, and the scopes it yields are
+			// the ones granted, so the page and the grant cannot disagree.
+			var redemption = ConsentTicket.Redeem(
+				ConsentTicket.CreateProtector(dataProtection),
+				Request.Form[ConsentTicket.FieldName],
+				subject,
+				Request.Form.SelectMany(field => field.Value.Select(
+					value => new KeyValuePair<string, string>(field.Key, value ?? string.Empty))),
+				out consentedScopes);
+
+			if (redemption != ConsentTicket.Refusal.None)
+			{
+				logger.LogWarning(
+					"Consent POST for {ClientId} refused: {Refusal}. The submitted request is "
+					+ "not the one the consent page was rendered for.",
+					request.ClientId, redemption);
+
+				// Answered here rather than redirected, for the same reason the antiforgery
+				// failure is: a request that does not match its own consent page is not
+				// established as the user's answer, so there is nobody to answer for.
+				return BadRequest(RefusalDetails(redemption));
+			}
+
 			authorizationId = await consentService.GrantAsync(
-				request.ClientId!, subject, request.GetScopes()) ?? authorizationId;
+				request.ClientId!, subject, consentedScopes) ?? authorizationId;
 		}
 
 		var identity = await connectService.BuildIdentityAsync(
-			user, request.GetScopes(), request.ClientId, decision.Context);
+			user, consentedScopes ?? [.. request.GetScopes()], request.ClientId, decision.Context);
 
 		// Attaching the authorization is what ties the issued code to the stored consent, so
 		// revoking the authorization later revokes the tokens that came from it.
@@ -178,26 +210,57 @@ public sealed class ConnectController(
 		return true;
 	}
 
+	/// <summary>
+	/// Turns a ticket refusal into the answer the user sees. Three outcomes, one wording for
+	/// two of them: a stale ticket and a missing one are both "start again", and that is also
+	/// what the user should do. A mismatch says so plainly instead — it is not a timing
+	/// problem and telling somebody to retry would send them round the same loop.
+	/// </summary>
+	private static ProblemDetails RefusalDetails(ConsentTicket.Refusal refusal) => refusal switch
+	{
+		ConsentTicket.Refusal.ScopeChanged or
+		ConsentTicket.Refusal.RequestChanged or
+		ConsentTicket.Refusal.WrongSubject => new ProblemDetails
+		{
+			Title = "This is not the request you were asked about.",
+			Detail =
+				"The details submitted do not match the consent page they came from, so "
+				+ "nothing was granted. Start the sign-in again from the application.",
+			Status = StatusCodes.Status400BadRequest,
+		},
+
+		_ => new ProblemDetails
+		{
+			Title = "The consent form has expired.",
+			Detail = "Start the sign-in again from the application.",
+			Status = StatusCodes.Status400BadRequest,
+		},
+	};
+
 	private ConsentModel BuildConsentModel(
-		ConsentEvaluation evaluation, string? userName, string? organizationName) =>
-		new()
+		ConsentEvaluation evaluation, string subject, string? userName, string? organizationName)
+	{
+		var parameters = ConsentTicket.RequestParameters(
+				(Request.HasFormContentType ? Request.Form.ToList() : Request.Query.ToList())
+					.SelectMany(p => p.Value.Select(
+						v => new KeyValuePair<string, string>(p.Key, v ?? string.Empty))))
+			.ToList();
+
+		return new()
 		{
 			DisplayName = evaluation.Prompt.DisplayName,
 			ClientId = evaluation.Prompt.ClientId,
 			Scopes = evaluation.Prompt.Scopes,
 			UserName = userName,
 			OrganizationName = organizationName,
-			// Re-posted verbatim so the POST is a complete authorization request. The consent
-			// field is added by the button, and the antiforgery token by the view; nothing else
-			// is invented here, so a parameter this server does not know about (a client's own
-			// extension, acr_values, login_hint) survives the round trip instead of being
-			// quietly dropped between the two legs.
-			Parameters = (Request.HasFormContentType ? Request.Form.ToList() : Request.Query.ToList())
-				.Where(p => !string.Equals(p.Key, "consent", StringComparison.Ordinal)
-					&& !p.Key.StartsWith("__", StringComparison.Ordinal))
-				.SelectMany(p => p.Value.Select(v => new KeyValuePair<string, string>(p.Key, v ?? string.Empty)))
-				.ToList(),
+			// Sealed over exactly the fields the form will re-post, which is why both come
+			// from the same filtered list rather than being gathered twice.
+			Ticket = ConsentTicket.Issue(
+				ConsentTicket.CreateProtector(dataProtection), subject, parameters,
+				clock.GetUtcNow()),
+			Parameters = parameters,
 		};
+	}
 
 	// ─── Token Endpoint ───────────────────────────────────────────────────────
 

@@ -417,11 +417,17 @@ public sealed class ConsentTests : IAsyncLifetime
     }
 
     /// <summary>
-    /// The scopes recorded are the ones the POST asked for and OpenIddict validated against
-    /// this client's permissions on that request — not the ones the page was rendered with. An
-    /// edited form can therefore only ask for less, or for something the client was already
-    /// permitted to ask for; a scope the client holds no permission for is refused by
-    /// OpenIddict before the consent code is reached.
+    /// A scope the client holds no permission for is refused by OpenIddict before the consent
+    /// code is reached at all — the outermost of the two defences, and the one that does not
+    /// depend on anything this server wrote.
+    ///
+    /// <para>
+    /// It is <b>not</b> sufficient, and CR-23 was wrong to argue that it was: it proves the
+    /// POST is a request the client could have made, not that it is the request the page was
+    /// shown for, and a scope the client <em>is</em> permitted slipped straight through. That
+    /// gap is CR-24's, and <c>ConsentBindingTests</c> is where it is tested; this stays as the
+    /// check on the cheaper outer refusal.
+    /// </para>
     /// </summary>
     [Fact]
     public async Task A_tampered_form_cannot_widen_beyond_the_clients_permissions()

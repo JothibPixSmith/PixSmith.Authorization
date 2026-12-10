@@ -70,6 +70,11 @@
             <input type="hidden" name="@parameter.Key" value="@parameter.Value" />
         }
 
+        @* CR-24. The hidden fields above are what the POST is validated as; this is what it
+           is validated *against*. Editing any of them without also forging this — which
+           needs the server's Data Protection key — is refused. *@
+        <input type="hidden" name="@ConsentTicket.FieldName" value="@Model.Ticket" />
+
         @* Which button was pressed is read from the submit button's own name. Deny is a
            deliberate answer, not a missing one: it returns access_denied to the client with
            its state, so the application can say the user said no instead of hanging. *@

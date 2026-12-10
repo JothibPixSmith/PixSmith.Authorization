@@ -342,6 +342,26 @@ public sealed class SecurityWebApplicationFactory : WebApplicationFactory<Progra
         return null;
     }
 
+    /// <summary>
+    /// Adds a second (or third) redirect URI to an existing client. Needed to test that the
+    /// consent answer is bound to the URI the page was rendered for: with only one registered
+    /// URI, swapping it is refused by OpenIddict and the binding is never reached.
+    /// </summary>
+    public async Task AddRedirectUriAsync(string clientId, string uri)
+    {
+        using var scope = Services.CreateScope();
+        var apps = scope.ServiceProvider.GetRequiredService<IOpenIddictApplicationManager>();
+
+        var app = await apps.FindByClientIdAsync(clientId)
+            ?? throw new InvalidOperationException($"no client '{clientId}'");
+
+        var descriptor = new OpenIddictApplicationDescriptor();
+        await apps.PopulateAsync(descriptor, app);
+        descriptor.RedirectUris.Add(new Uri(uri));
+
+        await apps.UpdateAsync(app, descriptor);
+    }
+
     /// <summary>Null when no client with that id exists.</summary>
     public async Task<object?> FindClientAsync(string clientId)
     {

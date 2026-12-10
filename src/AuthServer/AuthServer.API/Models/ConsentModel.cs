@@ -12,9 +12,16 @@ namespace PixSmith.Authorization.API.Models;
 /// (<see cref="Parameters"/>) so the second leg is a complete authorization request in its own
 /// right: OpenIddict validates the client, the redirect URI, the response type and the
 /// requested scopes against the client's permissions all over again, and the controller
-/// re-runs both the consent evaluation and the company check. Nothing is carried over from
-/// the first leg on trust, which is what makes a tampered form uninteresting — a user editing
-/// it can only ask for less, or for something the client was already permitted.
+/// re-runs both the consent evaluation and the company check.
+/// </para>
+///
+/// <para>
+/// That re-validation is not what keeps the form honest, though — CR-24. It proves the POST
+/// is a request this client could legitimately have made, not that it is the request this page
+/// was rendered for, and the two differ exactly where it matters: a page shown for
+/// <c>scope=openid</c> resubmitted as <c>scope=openid admin</c> passes every check above. The
+/// antiforgery token does not close it either, because it is bound to the session rather than
+/// to the form. <see cref="Ticket"/> is what closes it.
 /// </para>
 /// </summary>
 public sealed class ConsentModel
@@ -47,4 +54,13 @@ public sealed class ConsentModel
     /// an error the client can correlate.
     /// </summary>
     public IReadOnlyList<KeyValuePair<string, string>> Parameters { get; init; } = [];
+
+    /// <summary>
+    /// The same parameters, plus the signed-in user, sealed with Data Protection
+    /// (<c>ConsentTicket</c>). On the POST they are canonicalized again and compared against
+    /// this, and the scopes that get granted are read back out of it — so what the page was
+    /// rendered from is also what is authoritative, and an edited hidden field is a refusal
+    /// rather than a wider grant.
+    /// </summary>
+    public string Ticket { get; init; } = string.Empty;
 }
