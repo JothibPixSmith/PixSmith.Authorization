@@ -602,6 +602,78 @@ already behave. That is why the Blazor admin UI sends both on every save, popula
 application's current values: editing a display name must not quietly make the admin UI start
 prompting.
 
+**The user can see what they consented to, narrow it, and take it back — at
+`/Account/Apps`.** Consent was being *stored* and never shown: a permanent authorization per
+explicit client, with no page listing it and no way to withdraw one without "sign out
+everywhere", which ends every session and every application at once (ASVS 5.0 10.7.3, 10.4.9).
+`ConnectedAppsController` serves a Razor page behind the Identity cookie, under `/Account` so
+it inherits the no-JavaScript CSP that prefix already carries. It is deliberately **not** an
+API: a `/api/account/consents` endpoint under `ApiAccess` would let any application holding an
+`api` token enumerate and revoke the user's *other* applications. The consent page links to it
+in its small print and the Blazor profile links to it with `target="_top"` — Blazor intercepts
+same-origin anchors and this route has no entry in its router, so without that attribute the
+link lands on "nothing at this address".
+
+The listing is permanent authorizations **plus ad-hoc ones that still hold a valid refresh
+token**, and the second half is the point of 10.4.9. A `systematic` or first-party client
+stores no permanent authorization — it asks every time by design — so a page built from
+permanent grants alone shows nothing while that client sits on a 30-day refresh token. Two
+things were measured here. A stored token entry's `Type` is the full token-type URN, so the
+check is `TokenTypeIdentifiers.RefreshToken`; `TokenTypeHints.RefreshToken` is the wire value
+`refresh_token`, it is the constant that comes to hand first, and comparing against it matched
+nothing — every row silently reported no offline access, which is to say the page omitted the
+one fact it exists to show. And expiry is checked here rather than left to redemption, because
+the page is read long after the fact and a row offering to revoke access that lapsed last week
+is a row that teaches the user the page is wrong.
+
+Note which row `blazor-client` gets, because it is not the one its consent type suggests:
+`ConsentService.GrantAsync` stores a permanent authorization for `explicit` **and** `implicit`
+clients, but `ConnectController` only calls it on the prompt path — an `implicit` client is
+never prompted, so nothing of ours is stored and OpenIddict's own ad-hoc authorization is what
+the row is built from. Measured on staging: the admin UI's row carries no per-scope form and
+says so. That is correct rather than a gap (there is no stored grant to rewrite), but it means
+the page's permanent and ad-hoc halves are not the same thing as `explicit` and `systematic`.
+
+**The client id in the form is a filter over the signed-in user's own grants, never a key.**
+`POST /Account/Apps/Revoke` carries nothing but `client_id` and the antiforgery token. An
+authorization id or a subject from the form would be a direct object reference — the user
+would be naming a row rather than naming their own application — so neither is accepted, and
+an unknown client or one this user never authorized is answered **identically** to a
+successful revoke and changes nothing, since any other answer makes the page a probe for which
+client identifiers are registered. A control run with the sweep re-pointed at
+`FindByApplicationIdAsync` fails exactly one test, which is the one that says so. One audit
+line per attempt, with counts and identifiers and no token values.
+
+Revocation reuses `TokenRevocation`'s order — authorizations first, then tokens — as a second
+copy rather than a call, because that class lives in the API project and the dependency only
+runs the other way; the ordering is the part that must not drift. Measured with a control run:
+short-circuiting the token sweep leaves every test passing, because OpenIddict validates the
+authorization a refresh token hangs off when the token is redeemed, so withdrawing the
+authorization has already refused it. The sweep stays because the authorization-first ordering
+is only a guarantee if the thing it guards is actually done.
+
+**"Modify" is implemented, not deferred to revoke-and-consent-again.** Unticking an optional
+scope stores a *new* permanent authorization with the remaining scopes and then revokes the old
+ones and their tokens. Revoking the tokens is what makes it a narrowing rather than a label
+change: a refresh token minted under the wider grant would otherwise go on being exchanged for
+access tokens carrying the scope the user just removed. The submitted list is intersected with
+what was actually granted, so a hand-edited form naming a scope the user never consented to
+adds nothing — another control run, another single failing test. `openid` is kept whatever the
+form says, since dropping it alone is "revoke" spelled confusingly, and a narrowing that leaves
+nothing is performed as a revocation rather than stored as an authorization granting nothing.
+An ad-hoc grant has nothing stored to rewrite, so its row offers no per-scope form and says why
+instead of showing a control that would do nothing.
+
+The page says what revocation does *not* do: an access token already issued is a signed JWT
+validated against the key with no storage lookup, so it keeps working until it expires. The
+figure quoted is read from the built `OpenIddictServerOptions`, not from configuration — same
+reason `Program.cs` logs the lifetimes in force rather than the ones that were set.
+
+`ScopeDescriptions` is reached through `IScopeNarrator` now, shared by the consent page and
+this one. Two copies of that lookup would be two wordings, and a user comparing "Stay signed in
+when you are not here" against `offline_access` has no way to tell whether they are the same
+thing.
+
 **`OAuthClient.RequireConsent` is gone rather than mapped onto any of this.** It looked like
 the obvious single source of truth and was never read by anything: the whole
 `OAuthClientRegistration` registry is written by `/api/admin/clients` and never reaches

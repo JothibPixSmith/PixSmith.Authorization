@@ -54,6 +54,23 @@
             }
         </div>
 
+        @* CR-25 / ASVS 5.0 10.7.3. The review-and-revoke surface lives on the authorization
+           server, not here: this admin UI is an OAuth client like any other, and a page here
+           would be one more thing holding a token that can reach those grants. target="_top"
+           is load-bearing — Blazor intercepts same-origin anchors, and /Account/Apps is a
+           server-rendered page with no route in this router, so without it the click lands on
+           "nothing at this address". *@
+        <div class="bg-white rounded-xl shadow-sm border border-gray-100 p-6 space-y-3">
+            <h3 class="font-semibold text-gray-700">Connected apps</h3>
+            <p class="text-sm text-gray-500">
+                Review what you have allowed each application to do with your account, change
+                it, or remove its access.
+            </p>
+            <a href="/Account/Apps" target="_top" class="text-blue-600 hover:underline text-sm">
+                Manage connected apps →
+            </a>
+        </div>
+
         <!-- Account Info -->
         <div class="bg-white rounded-xl shadow-sm border border-gray-100 p-6 space-y-3">
             <h3 class="font-semibold text-gray-700">Account Information</h3>

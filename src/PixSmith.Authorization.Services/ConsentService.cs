@@ -1,5 +1,4 @@
 using Microsoft.Extensions.Logging;
-using Microsoft.Extensions.Options;
 using OpenIddict.Abstractions;
 using PixSmith.Authorization.Infrastructure.OpenIddict;
 using PixSmith.Authorization.Services.Interfaces;
@@ -21,8 +20,7 @@ namespace PixSmith.Authorization.Services;
 public sealed class ConsentService(
     IOpenIddictApplicationManager applications,
     IOpenIddictAuthorizationManager authorizations,
-    IOpenIddictScopeManager scopes,
-    IOptions<RefreshTokenOptions> refreshTokens,
+    IScopeNarrator narrator,
     ILogger<ConsentService> logger) : IConsentService
 {
     public async Task<ConsentEvaluation> EvaluateAsync(
@@ -57,7 +55,7 @@ public sealed class ConsentService(
             await applications.GetDisplayNameAsync(application, ct) is { Length: > 0 } name
                 ? name
                 : clientId,
-            await DescribeAsync(scopeList, ct));
+            await narrator.DescribeAsync(scopeList, ct));
 
         if (outcome == ConsentOutcome.ConsentRequired)
         {
@@ -139,38 +137,5 @@ public sealed class ConsentService(
         }
 
         return null;
-    }
-
-    /// <summary>
-    /// Turns the requested scopes into lines a user can act on. A registered scope's own
-    /// display name and description win over the built-in table — see
-    /// <see cref="ScopeDescriptions"/>.
-    /// </summary>
-    private async Task<IReadOnlyList<ScopeDescription>> DescribeAsync(
-        ImmutableArray<string> scopeList, CancellationToken ct)
-    {
-        var lifetime = TimeSpan.FromSeconds(
-            refreshTokens.Value.AbsoluteLifetimeSeconds > 0
-                ? refreshTokens.Value.AbsoluteLifetimeSeconds
-                : 2_592_000);
-
-        var described = new List<ScopeDescription>(scopeList.Length);
-
-        foreach (var scope in scopeList)
-        {
-            string? displayName = null, description = null;
-
-            // offline_access and openid are not registered as scope entities, so this lookup
-            // comes back empty for them and the table supplies the wording.
-            if (await scopes.FindByNameAsync(scope, ct) is { } entity)
-            {
-                displayName = await scopes.GetDisplayNameAsync(entity, ct);
-                description = await scopes.GetDescriptionAsync(entity, ct);
-            }
-
-            described.Add(ScopeDescriptions.Describe(scope, displayName, description, lifetime));
-        }
-
-        return described;
     }
 }

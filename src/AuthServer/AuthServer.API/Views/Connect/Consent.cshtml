@@ -88,7 +88,10 @@
         </button>
     </form>
 
+    @* CR-25. A consent page that does not say how the decision is undone asks for a decision
+       the user cannot walk back. The link is to this server's own page, not the client's. *@
     <p class="text-center text-xs text-gray-500 border-t border-gray-200 pt-2">
-        You can revoke this at any time by signing out everywhere.
+        You can remove this application's access later at
+        <a class="text-blue-600 hover:underline" href="/Account/Apps">Connected apps</a>.
     </p>
 </div>

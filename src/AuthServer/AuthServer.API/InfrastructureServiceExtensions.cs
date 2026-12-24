@@ -468,7 +468,12 @@ public static class InfrastructureServiceExtensions
 		services.AddTransient<ITenantContextResolver, TenantContextResolver>();
 		services.AddTransient<ITenantAccessPolicy, TenantAccessPolicy>();
 		services.AddTransient<IConnectService, ConnectService>();
+		services.AddTransient<IScopeNarrator, ScopeNarrator>();
 		services.AddTransient<IConsentService, ConsentService>();
+
+		// CR-25. Scoped like TokenRevocation and for the same reason: the OpenIddict managers
+		// it revokes through are scoped to the request's DbContext.
+		services.AddScoped<IConnectedAppsService, ConnectedAppsService>();
 		services.AddTransient<IOAuthClientService, OAuthClientService>();
 		services.AddTransient<ITenantService, TenantService>();
 		services.AddScoped<IOidcAppService, OidcAppService>();
