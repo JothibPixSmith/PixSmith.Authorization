@@ -1,16 +1,32 @@
-name: CI
+name: CI/CD
+
+# build-and-test ──► docker-image ──► publish-image
+#   (every run)       (every run)      (push to main or a v* tag only)
+#
+# The job name `build-and-test` is a required status check in the "Protect main" ruleset.
+# Renaming it leaves main waiting on a check that never reports, so change both together.
 
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # Superseded PR runs are cancelled; runs on main and on tags always finish, so a publish is
+  # never cut off halfway.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # Placeholders until the registry is chosen — publish-image only prints what it would push.
+  # For GHCR this would be ghcr.io and ${{ github.repository_owner }}/pixsmith-authorization.
+  REGISTRY: registry.example.invalid
+  IMAGE_NAME: pixsmith/pixsmith-authorization
 
 jobs:
   build-and-test:
@@ -54,3 +70,143 @@ jobs:
           name: test-results
           path: TestResults/*.trx
           if-no-files-found: ignore
+
+  docker-image:
+    needs: build-and-test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      tags: ${{ steps.meta.outputs.tags }}
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # On a release tag, the tag and the assembly version must agree, or the image would be
+      # published as v0.2.0 while the binaries inside it say 0.1.0.
+      - name: Read version
+        id: version
+        run: |
+          version="$(grep -oP '(?<=<Version>)[^<]+' src/Directory.Build.props)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Assembly version: $version"
+          if [[ "$GITHUB_REF" == refs/tags/v* && "${GITHUB_REF_NAME#v}" != "$version" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match <Version>$version</Version> in src/Directory.Build.props"
+            exit 1
+          fi
+
+      - name: Image metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          # v1.2.3 → 1.2.3 and 1.2 (and latest); main → main; every build → sha-<short>.
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=ref,event=branch
+            type=ref,event=pr
+            type=sha
+          labels: |
+            org.opencontainers.image.title=PixSmith Authorization
+            org.opencontainers.image.description=OAuth 2.0 / OpenID Connect authorization server
+            org.opencontainers.image.licenses=MIT
+            org.opencontainers.image.version=${{ steps.version.outputs.version }}
+
+      - uses: docker/setup-buildx-action@v3
+
+      # The Dockerfile's last stage is `debug` (SDK image, Development, debugger installed), so
+      # an untargeted build produces the image that must never be deployed. Always `runtime`.
+      - name: Build runtime image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: runtime
+          platforms: linux/amd64
+          # Pull the base images fresh every time: a pin delivers fixes only when something
+          # pulls it (see CLAUDE.md, "A pin is not a patch level").
+          pull: true
+          push: false
+          load: true
+          tags: |
+            pixsmith-authorization:ci
+            ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke test
+        run: .github/scripts/smoke-test-image.sh pixsmith-authorization:ci
+
+      - name: Save image
+        if: github.event_name == 'push'
+        run: docker save pixsmith-authorization:ci | gzip > image.tar.gz
+
+      - name: Upload image
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@v4
+        with:
+          name: docker-image
+          path: image.tar.gz
+          retention-days: 7
+
+  publish-image:
+    needs: docker-image
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # A GitHub environment is where the registry credentials will live, and where required
+    # reviewers or a wait timer can be added later to gate releases.
+    environment: container-registry
+    # GHCR would additionally need `packages: write` here.
+    permissions:
+      contents: read
+    steps:
+      - name: Download image
+        uses: actions/download-artifact@v4
+        with:
+          name: docker-image
+
+      # Publishes exactly the image that passed the smoke test, rather than rebuilding it.
+      - name: Load image
+        run: gunzip -c image.tar.gz | docker load
+
+      - name: Tag image
+        env:
+          TAGS: ${{ needs.docker-image.outputs.tags }}
+        run: |
+          while read -r tag; do
+            [ -n "$tag" ] && docker tag pixsmith-authorization:ci "$tag"
+          done <<< "$TAGS"
+
+      # ── Placeholder ──────────────────────────────────────────────────────────
+      # Replace this step with a registry login and push once the registry exists, e.g.:
+      #
+      #   - uses: docker/login-action@v3
+      #     with:
+      #       registry: ${{ env.REGISTRY }}
+      #       username: ${{ secrets.REGISTRY_USERNAME }}
+      #       password: ${{ secrets.REGISTRY_TOKEN }}
+      #
+      #   - name: Push image
+      #     env:
+      #       TAGS: ${{ needs.docker-image.outputs.tags }}
+      #     run: |
+      #       while read -r tag; do
+      #         [ -n "$tag" ] && docker push "$tag"
+      #       done <<< "$TAGS"
+      #
+      # and set REGISTRY / IMAGE_NAME at the top of this file.
+      - name: Push image (dry run)
+        env:
+          TAGS: ${{ needs.docker-image.outputs.tags }}
+          VERSION: ${{ needs.docker-image.outputs.version }}
+        run: |
+          echo "::notice::Dry run — no registry is configured yet, so nothing was pushed."
+          {
+            echo "### Image ready to publish (dry run)"
+            echo
+            echo "Version **$VERSION**. These tags would be pushed:"
+            echo
+            while read -r tag; do [ -n "$tag" ] && echo "- \`$tag\`"; done <<< "$TAGS"
+          } >> "$GITHUB_STEP_SUMMARY"
+          docker image ls --filter "reference=$REGISTRY/$IMAGE_NAME"
