@@ -74,7 +74,7 @@ contains `PixSmith.Authorization.API.csproj`.
 | `PixSmith.Authorization.API` | HTTP entry point — `ConnectController` (OIDC protocol), `AccountController` (login/SSO), `AdminController` (user & client management) |
 | `PixSmith.Authorization.DataContext` | `ApplicationDbContext` combining Identity + OpenIddict + custom tables (`UserProfile`, `OAuthClientRegistration`, `AuditLog`) |
 | `PixSmith.Authorization.Repositories` | EF Core implementations of `IUserRepository` / `IOAuthClientRepository` |
-| `PixSmith.Authorization.Services` | `UserService`, `OAuthClientService`, `PasswordHashingService`, `EmailService` (stub) |
+| `PixSmith.Authorization.Services` | `UserService`, `OAuthClientService`, `PasswordHashingService`, `EmailService` (writes to a database outbox, delivered over SMTP by MailKit) |
 | `BlazorClient` | Blazor WASM admin UI, served by the API at the same origin. Signs in with **authorization code + PKCE** via `AddOidcAuthentication`, redirecting to the server's own login page; `ApiAuthorizationMessageHandler` attaches the token. It never handles a password |
 
 ### Key design points

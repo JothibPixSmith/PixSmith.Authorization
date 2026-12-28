@@ -252,12 +252,12 @@ Dependencies always point inward. The Domain has no external package references.
 
 ## Production Checklist
 
-- [ ] Change the M2M client secret (`OpenIddict__M2MClient__ClientSecret`)
+- [ ] Generate a unique M2M client secret (`OpenIddict__M2MClient__ClientSecret`) — startup refuses to run without one. **Never use `m2m-super-secret-change-in-production`**: it was the committed default in early versions, is still in this repository's git history, and must be treated as public. Rotate it on any deployment that ever ran with it
 - [ ] Remove `AdminSeed__*` environment variables after first boot
-- [ ] Replace SQLite with PostgreSQL or SQL Server
-- [ ] Replace `AddEphemeralEncryptionKey/SigningKey` with real X.509 certificates
+- [ ] Use PostgreSQL (`Database__Provider=Postgres`) rather than the SQLite default
+- [ ] Supply X.509 signing and encryption certificates (`OpenIddict:Certificates:Signing:*` / `Encryption:*`) — outside Development and Testing, startup refuses to run without them
 - [ ] Mount a persistent volume for `/app/data` (database + data-protection keys)
-- [ ] Set `RequireConfirmedEmail = true` and implement `IEmailService`
+- [ ] Point `Email:Smtp:*` and `Email:FromAddress` at a real mail relay — confirmation, reset and lockout mail are delivered only by email, and the default targets a local sink on port 1025
 - [ ] Configure a reverse proxy (nginx, Traefik) and set `OpenIddict__BlazorClient__BaseUri` to the public URL
 - [ ] Name that proxy as trusted (`ForwardedHeaders__KnownNetworks__0` / `TRUSTED_PROXY_NETWORK`) — the server refuses to start without it
 - [ ] **Refresh base images on every build, and recreate containers to apply them.** A floating tag such as `postgres:17-alpine` or `dotnet/aspnet:10.0` delivers a fix only when something pulls it, and a build reuses whatever layer is already on the build host indefinitely; a long-lived container goes on running the image it started with however often the tag is rebuilt. Both start scripts pull the bases before building and warn when a running container is behind its pin — a deployment pipeline needs the equivalent, or the pins are decoration
