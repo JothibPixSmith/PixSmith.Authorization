@@ -2,6 +2,9 @@
 
 An OAuth 2.0 / OIDC authorization server built with **.NET 10**, **OpenIddict**, **ASP.NET Identity**, and a **Blazor WASM** admin UI. The Blazor client is hosted by the API — a single process, single port.
 
+[![CI](https://github.com/JothibPixSmith/PixSmith.Authorization/actions/workflows/ci.yml/badge.svg)](https://github.com/JothibPixSmith/PixSmith.Authorization/actions/workflows/ci.yml)
+· [Changelog](CHANGELOG.md) · [Security policy](SECURITY.md) — please report vulnerabilities privately, not as issues · [MIT licence](LICENSE)
+
 ---
 
 ## Prerequisites
