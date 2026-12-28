@@ -1,6 +1,7 @@
 ﻿using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Mvc;
+using PixSmith.Authorization.API.Security;
 using PixSmith.Authorization.DataContext;
 using PixSmith.Authorization.Services;
 using PixSmith.Authorization.Services.Interfaces;
@@ -15,7 +16,9 @@ public sealed class AdminController(
     IUserService userService,
     IOAuthClientService clientService,
     ITenantService tenantService,
+    ITenantAccessService tenantAccessService,
     IOidcAppService oidcAppService,
+    IOidcScopeService oidcScopeService,
     UserManager<IdentityUser<Guid>> userManager) : ControllerBase
 {
     // ─── Dashboard ────────────────────────────────────────────────────────────
@@ -262,8 +265,18 @@ public sealed class AdminController(
         return result.IsSuccess ? Ok(result.Value) : NotFound();
     }
 
+    // Every mutating tenant operation below is gated on an offline signature quorum plus an
+    // interactive human administrator. Read operations are not — listing tenants is not a
+    // way to gain control of the registry, and gating it would make the control unusable.
+    //
+    // Delete and deactivate are gated alongside create deliberately: an attacker who can
+    // delete a tenancy and recreate it under their own control has taken over the registry
+    // just as effectively as one who can create at will.
+
     [HttpPost("tenants")]
+    [RequireProvisioningSignature]
     [ProducesResponseType(typeof(TenantDto), 201)]
+    [ProducesResponseType(typeof(ProblemDetails), 403)]
     public async Task<IActionResult> CreateTenant([FromBody] CreateTenantRequest request)
     {
         var result = await tenantService.CreateAsync(request);
@@ -272,6 +285,7 @@ public sealed class AdminController(
     }
 
     [HttpPut("tenants/{id:guid}")]
+    [RequireProvisioningSignature]
     public async Task<IActionResult> UpdateTenant(Guid id, [FromBody] UpdateTenantRequest request)
     {
         var result = await tenantService.UpdateAsync(id, request);
@@ -279,6 +293,7 @@ public sealed class AdminController(
     }
 
     [HttpPost("tenants/{id:guid}/activate")]
+    [RequireProvisioningSignature]
     public async Task<IActionResult> ActivateTenant(Guid id)
     {
         var result = await tenantService.ActivateAsync(id);
@@ -286,6 +301,7 @@ public sealed class AdminController(
     }
 
     [HttpPost("tenants/{id:guid}/deactivate")]
+    [RequireProvisioningSignature]
     public async Task<IActionResult> DeactivateTenant(Guid id)
     {
         var result = await tenantService.DeactivateAsync(id);
@@ -293,9 +309,162 @@ public sealed class AdminController(
     }
 
     [HttpDelete("tenants/{id:guid}")]
+    [RequireProvisioningSignature]
     public async Task<IActionResult> DeleteTenant(Guid id)
     {
         var result = await tenantService.DeleteAsync(id);
+        return result.IsSuccess ? Ok() : BadRequest(new { error = result.Error });
+    }
+
+
+    // ─── OIDC Scope Management ────────────────────────────────────────────────
+    //
+    // A scope's resources become the `aud` of every token granted it, so this is where
+    // audience isolation is configured. Managed at runtime rather than seeded in code,
+    // because onboarding an application should not require a redeploy.
+
+    [HttpGet("oidc-scopes")]
+    [ProducesResponseType(typeof(IReadOnlyList<OidcScopeDto>), 200)]
+    public async Task<IActionResult> GetOidcScopes(CancellationToken ct)
+    {
+        var result = await oidcScopeService.GetAllAsync(ct);
+        return result.IsSuccess ? Ok(result.Value) : StatusCode(500);
+    }
+
+    [HttpGet("oidc-scopes/{name}")]
+    [ProducesResponseType(typeof(OidcScopeDto), 200)]
+    [ProducesResponseType(404)]
+    public async Task<IActionResult> GetOidcScope(string name, CancellationToken ct)
+    {
+        var result = await oidcScopeService.GetByNameAsync(name, ct);
+        return result.IsSuccess ? Ok(result.Value) : NotFound(new { error = result.Error });
+    }
+
+    [HttpPost("oidc-scopes")]
+    [ProducesResponseType(typeof(OidcScopeDto), 201)]
+    [ProducesResponseType(typeof(ProblemDetails), 400)]
+    public async Task<IActionResult> CreateOidcScope(
+        [FromBody] CreateOidcScopeRequest request, CancellationToken ct)
+    {
+        var result = await oidcScopeService.CreateAsync(request, ct);
+        if (!result.IsSuccess) return BadRequest(new { error = result.Error });
+
+        return CreatedAtAction(nameof(GetOidcScope), new { name = result.Value!.Name }, result.Value);
+    }
+
+    [HttpPut("oidc-scopes/{name}")]
+    public async Task<IActionResult> UpdateOidcScope(
+        string name, [FromBody] UpdateOidcScopeRequest request, CancellationToken ct)
+    {
+        var result = await oidcScopeService.UpdateAsync(name, request, ct);
+        return result.IsSuccess ? Ok() : BadRequest(new { error = result.Error });
+    }
+
+    [HttpDelete("oidc-scopes/{name}")]
+    public async Task<IActionResult> DeleteOidcScope(string name, CancellationToken ct)
+    {
+        var result = await oidcScopeService.DeleteAsync(name, ct);
+        return result.IsSuccess ? Ok() : BadRequest(new { error = result.Error });
+    }
+
+    // ─── Tenant Membership & Subscriptions ────────────────────────────────────
+    //
+    // Not gated by [RequireProvisioningSignature]. That control guards the tenant
+    // *registry* — bringing a tenancy into existence. Adding a member to a company that
+    // already exists, or subscribing it to an application, is routine administration
+    // within an established tenancy, and requiring two offline signatures for every
+    // staff change would make the control something people route around.
+
+    [HttpGet("tenants/{tenantId:guid}/members")]
+    [ProducesResponseType(typeof(IEnumerable<TenantMemberDto>), 200)]
+    public async Task<IActionResult> GetTenantMembers(Guid tenantId, CancellationToken ct)
+    {
+        var result = await tenantAccessService.GetMembersAsync(tenantId, ct);
+        return result.IsSuccess ? Ok(result.Value) : NotFound(new { error = result.Error });
+    }
+
+    [HttpPost("tenants/{tenantId:guid}/members")]
+    [ProducesResponseType(typeof(TenantMemberDto), 201)]
+    public async Task<IActionResult> AddTenantMember(
+        Guid tenantId, [FromBody] AddTenantMemberRequest request, CancellationToken ct)
+    {
+        var result = await tenantAccessService.AddMemberAsync(tenantId, request, ct);
+        if (!result.IsSuccess) return BadRequest(new { error = result.Error });
+
+        return CreatedAtAction(nameof(GetTenantMembers), new { tenantId }, result.Value);
+    }
+
+    [HttpPut("tenants/{tenantId:guid}/members/{userId:guid}")]
+    public async Task<IActionResult> UpdateTenantMember(
+        Guid tenantId, Guid userId, [FromBody] UpdateTenantMemberRequest request, CancellationToken ct)
+    {
+        var result = await tenantAccessService.UpdateMemberAsync(tenantId, userId, request, ct);
+        return result.IsSuccess ? Ok() : BadRequest(new { error = result.Error });
+    }
+
+    /// <summary>
+    /// Bars or restores one member's access to one application. A denial overrides the
+    /// company's subscription, so it affects that person only.
+    /// </summary>
+    [HttpPut("tenants/{tenantId:guid}/members/{userId:guid}/applications/{clientId}")]
+    public async Task<IActionResult> SetTenantMemberApplicationAccess(
+        Guid tenantId, Guid userId, string clientId,
+        [FromBody] SetMemberApplicationAccessRequest request, CancellationToken ct)
+    {
+        var result = await tenantAccessService
+            .SetMemberApplicationAccessAsync(tenantId, userId, clientId, request, ct);
+
+        return result.IsSuccess ? Ok() : BadRequest(new { error = result.Error });
+    }
+
+    [HttpDelete("tenants/{tenantId:guid}/members/{userId:guid}")]
+    public async Task<IActionResult> RemoveTenantMember(Guid tenantId, Guid userId, CancellationToken ct)
+    {
+        var result = await tenantAccessService.RemoveMemberAsync(tenantId, userId, ct);
+        return result.IsSuccess ? Ok() : BadRequest(new { error = result.Error });
+    }
+
+    /// <summary>Every company a user belongs to — the data behind a company picker.</summary>
+    [HttpGet("users/{userId:guid}/memberships")]
+    [ProducesResponseType(typeof(IEnumerable<UserMembershipDto>), 200)]
+    public async Task<IActionResult> GetUserMemberships(Guid userId, CancellationToken ct)
+    {
+        var result = await tenantAccessService.GetMembershipsForUserAsync(userId, ct);
+        return result.IsSuccess ? Ok(result.Value) : StatusCode(500);
+    }
+
+    [HttpGet("tenants/{tenantId:guid}/applications")]
+    [ProducesResponseType(typeof(IEnumerable<TenantApplicationDto>), 200)]
+    public async Task<IActionResult> GetTenantApplications(Guid tenantId, CancellationToken ct)
+    {
+        var result = await tenantAccessService.GetApplicationsAsync(tenantId, ct);
+        return result.IsSuccess ? Ok(result.Value) : NotFound(new { error = result.Error });
+    }
+
+    [HttpPost("tenants/{tenantId:guid}/applications")]
+    [ProducesResponseType(typeof(TenantApplicationDto), 201)]
+    public async Task<IActionResult> AddTenantApplication(
+        Guid tenantId, [FromBody] AddTenantApplicationRequest request, CancellationToken ct)
+    {
+        var result = await tenantAccessService.AddApplicationAsync(tenantId, request, ct);
+        if (!result.IsSuccess) return BadRequest(new { error = result.Error });
+
+        return CreatedAtAction(nameof(GetTenantApplications), new { tenantId }, result.Value);
+    }
+
+    [HttpPut("tenants/{tenantId:guid}/applications/{clientId}")]
+    public async Task<IActionResult> UpdateTenantApplication(
+        Guid tenantId, string clientId, [FromBody] UpdateTenantApplicationRequest request, CancellationToken ct)
+    {
+        var result = await tenantAccessService.UpdateApplicationAsync(tenantId, clientId, request, ct);
+        return result.IsSuccess ? Ok() : BadRequest(new { error = result.Error });
+    }
+
+    [HttpDelete("tenants/{tenantId:guid}/applications/{clientId}")]
+    public async Task<IActionResult> RemoveTenantApplication(
+        Guid tenantId, string clientId, CancellationToken ct)
+    {
+        var result = await tenantAccessService.RemoveApplicationAsync(tenantId, clientId, ct);
         return result.IsSuccess ? Ok() : BadRequest(new { error = result.Error });
     }
 
@@ -339,5 +508,27 @@ public sealed class AdminController(
     {
         var result = await oidcAppService.DeleteAsync(clientId, ct);
         return result.IsSuccess ? Ok() : BadRequest(new { error = result.Error });
+    }
+
+    /// <summary>
+    /// Rotates a confidential application's client secret and returns the new value.
+    ///
+    /// <para>
+    /// Separate from the update endpoint deliberately: rotation invalidates the credentials
+    /// every deployment of that client is using, and that should never be a side effect of
+    /// editing a redirect URI.
+    /// </para>
+    /// </summary>
+    [HttpPost("oidc-apps/{clientId}/rotate-secret")]
+    [ProducesResponseType(typeof(RotateClientSecretResponse), 200)]
+    [ProducesResponseType(typeof(ProblemDetails), 400)]
+    public async Task<IActionResult> RotateOidcAppSecret(
+        string clientId, [FromBody] RotateClientSecretRequest? request, CancellationToken ct)
+    {
+        // The body is optional: no secret supplied means "generate one".
+        var result = await oidcAppService.RotateSecretAsync(
+            clientId, request ?? new RotateClientSecretRequest(null), ct);
+
+        return result.IsSuccess ? Ok(result.Value) : BadRequest(new { error = result.Error });
     }
 }

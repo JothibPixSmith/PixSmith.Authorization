@@ -1,0 +1,7 @@
+<Project>
+  <!-- One version for every shipped assembly. Bump it here, add a CHANGELOG.md entry, and tag
+       the commit vX.Y.Z. -->
+  <PropertyGroup>
+    <Version>0.1.0</Version>
+  </PropertyGroup>
+</Project>

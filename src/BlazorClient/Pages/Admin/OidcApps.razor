@@ -84,6 +84,50 @@
                     </div>
                 </div>
 
+                @* ── CR-23 ───────────────────────────────────────────────────────────
+                   Both are sent on every update, not only when changed: the server reads an
+                   omitted value as a request for the default, so leaving them out of an edit
+                   would put consent back to "explicit" and narrow the response modes to
+                   "query" behind the administrator's back. *@
+                <div>
+                    <label class="text-sm font-medium text-gray-700">User Consent</label>
+                    <select @bind="_form.ConsentType" class="mt-1 block w-full border border-gray-300 rounded-md px-3 py-2 text-sm">
+                        <option value="explicit">Explicit — ask once, then remember</option>
+                        <option value="systematic">Systematic — ask on every sign-in</option>
+                        <option value="implicit">Implicit — never ask (first-party apps only)</option>
+                        <option value="external">External — consent is recorded elsewhere</option>
+                    </select>
+                    @if (_form.ConsentType == "implicit" && _form.ClientType == "public")
+                    {
+                        <p class="text-xs text-amber-700 bg-amber-50 px-2 py-1 rounded mt-1">
+                            A public client cannot prove which application it is, and this one
+                            will never ask the user. Intended only for first-party
+                            applications; it is recorded in the audit log and named at startup.
+                        </p>
+                    }
+                </div>
+
+                <div>
+                    <p class="text-sm font-medium text-gray-700 mb-2">Response Modes</p>
+                    <div class="flex flex-wrap gap-3">
+                        @foreach (var mode in _allResponseModes)
+                        {
+                            var captured = mode;
+                            <label class="flex items-center gap-2 text-sm text-gray-600">
+                                <input type="checkbox"
+                                       checked="@_form.ResponseModes.Contains(captured)"
+                                       @onchange="e => ToggleList(_form.ResponseModes, captured, (bool)e.Value!)" />
+                                @captured
+                            </label>
+                        }
+                    </div>
+                    <p class="text-xs text-gray-500 mt-1">
+                        How the authorization code is returned. Leave this at <code>query</code>
+                        unless the application actually uses another mode — every mode left
+                        available is one an attacker can ask for.
+                    </p>
+                </div>
+
                 <div>
                     <p class="text-sm font-medium text-gray-700 mb-1">Redirect URIs</p>
                     <div class="flex gap-2">
@@ -212,6 +256,11 @@
                     <div class="flex gap-3 pt-1 border-t border-gray-100">
                         <button @onclick="() => ShowEditModal(app)"
                                 class="text-xs text-blue-600 hover:underline">Edit</button>
+                        @if (string.Equals(app.ClientType, "confidential", StringComparison.OrdinalIgnoreCase))
+                        {
+                            <button @onclick="() => ShowRotateModal(app)"
+                                    class="text-xs text-amber-600 hover:underline">Rotate secret</button>
+                        }
                         <button @onclick="() => DeleteAppAsync(app.ClientId)"
                                 class="text-xs text-red-500 hover:underline">Delete</button>
                     </div>
@@ -221,12 +270,57 @@
     }
 </div>
 
+@if (_rotating is not null)
+{
+    <div class="fixed inset-0 bg-black/40 flex items-center justify-center z-50">
+        <div class="bg-white rounded-2xl shadow-2xl w-full max-w-lg p-6 space-y-4">
+            @if (_rotatedSecret is null)
+            {
+                <h2 class="text-lg font-bold text-gray-800">Rotate secret — @_rotating.ClientId</h2>
+                <div class="bg-amber-50 border border-amber-200 rounded-lg px-4 py-3 text-sm text-amber-800">
+                    Every deployment sharing this client ID stops authenticating the moment this
+                    completes — there is no overlap window. Make sure you can update them all.
+                    Registering one client per environment keeps a rotation scoped to one of them.
+                </div>
+                <InputField Label="New secret (leave blank to generate a strong one)"
+                            @bind-Value="_chosenSecret" Placeholder="Generated automatically" />
+                @if (_rotateError is not null)
+                {
+                    <p class="text-sm text-red-600">@_rotateError</p>
+                }
+                <div class="flex justify-end gap-3 pt-2">
+                    <button @onclick="CloseRotateModal" class="btn-secondary">Cancel</button>
+                    <button @onclick="RotateAsync" class="btn-primary" disabled="@_rotatingBusy">
+                        @(_rotatingBusy ? "Rotating..." : "Rotate secret")
+                    </button>
+                </div>
+            }
+            else
+            {
+                <h2 class="text-lg font-bold text-gray-800">New secret for @_rotating.ClientId</h2>
+                <div class="bg-red-50 border border-red-200 rounded-lg px-4 py-3 text-sm text-red-700">
+                    Copy this now. It is stored hashed and cannot be shown again — losing it means
+                    rotating a second time.
+                </div>
+                <code class="block bg-gray-100 rounded-lg p-3 text-sm break-all font-mono">@_rotatedSecret</code>
+                <div class="flex justify-end pt-2">
+                    <button @onclick="CloseRotateModal" class="btn-primary">Done</button>
+                </div>
+            }
+        </div>
+    </div>
+}
+
 @code {
     private static readonly string[] _allGrantTypes =
         ["authorization_code", "client_credentials", "password", "refresh_token"];
 
     private static readonly string[] _allScopes =
         ["openid", "profile", "email", "roles", "offline_access", "api", "admin"];
+
+    // The three the server can grant. JARM's signed-response modes are deliberately absent:
+    // nothing here signs response parameters, and the server refuses them (ResponseModePolicy).
+    private static readonly string[] _allResponseModes = ["query", "form_post", "fragment"];
 
     private List<OidcAppModel> _apps = [];
     private bool _loading = true;
@@ -269,6 +363,14 @@
             PostLogoutRedirectUris = [.. app.PostLogoutRedirectUris],
             Scopes = [.. app.Scopes],
             GrantTypes = [.. app.GrantTypes],
+            ConsentType = app.ConsentType ?? "explicit",
+            // Null means the application has no allowlist stored and may use any mode. There
+            // is no checkbox state for "unrestricted", so the form offers the three and saving
+            // the dialog restricts the application — which is the intended direction, but it
+            // happens on save rather than silently, and the boxes show what it would become.
+            ResponseModes = app.ResponseModes is { Count: > 0 }
+                ? [.. app.ResponseModes]
+                : [.. _allResponseModes],
         };
         _newRedirectUri = string.Empty;
         _newLogoutUri = string.Empty;
@@ -299,6 +401,8 @@
                     PostLogoutRedirectUris = _form.PostLogoutRedirectUris,
                     Scopes = _form.Scopes,
                     GrantTypes = _form.GrantTypes,
+                    ConsentType = _form.ConsentType,
+                    ResponseModes = _form.ResponseModes,
                 };
                 await OidcApi.UpdateAppAsync(_editing.ClientId, update);
             }
@@ -315,6 +419,51 @@
             _formError = ex.Message;
         }
         finally { _saving = false; }
+    }
+
+    // ── Secret rotation ──────────────────────────────────────────────────────
+    // Separate from editing on purpose: rotation invalidates the credentials every
+    // deployment of this client is using.
+
+    private OidcAppModel? _rotating;
+    private string _chosenSecret = string.Empty;
+    private string? _rotatedSecret;
+    private string? _rotateError;
+    private bool _rotatingBusy;
+
+    private void ShowRotateModal(OidcAppModel app)
+    {
+        _rotating = app;
+        _chosenSecret = string.Empty;
+        _rotatedSecret = null;
+        _rotateError = null;
+    }
+
+    private void CloseRotateModal()
+    {
+        _rotating = null;
+        _rotatedSecret = null;
+        _chosenSecret = string.Empty;
+    }
+
+    private async Task RotateAsync()
+    {
+        if (_rotating is null) return;
+
+        _rotatingBusy = true;
+        _rotateError = null;
+        try
+        {
+            _rotatedSecret = await OidcApi.RotateSecretAsync(_rotating.ClientId, _chosenSecret);
+        }
+        catch (Exception ex)
+        {
+            _rotateError = ex.Message;
+        }
+        finally
+        {
+            _rotatingBusy = false;
+        }
     }
 
     private async Task DeleteAppAsync(string clientId)

@@ -1,0 +1,169 @@
+@model ConnectedAppsModel
+@{
+    ViewData["Title"] = "Connected apps";
+
+    string When(DateTimeOffset? at) => at is null ? "—" : at.Value.UtcDateTime.ToString("d MMM yyyy");
+}
+
+@*
+    Connected apps (CR-25 / ASVS 5.0 10.7.3, 10.4.9).
+
+    No JavaScript — /Account/* is served with `default-src 'none'; style-src 'self'`, so every
+    control here is a plain form, and a utility class used below has to exist in
+    wwwroot/css/auth.css because there is no build step.
+
+    Both forms carry @Html.AntiForgeryToken() explicitly: the tag helper does not inject one
+    for a form with a literal action attribute, and these need the literal action.
+*@
+
+<div class="bg-white border border-gray-200 rounded-2xl shadow-sm p-8 w-full max-w-2xl space-y-6">
+
+    <div class="space-y-1">
+        <h1 class="text-2xl font-bold text-gray-800">Connected apps</h1>
+        <p class="text-sm text-gray-500">
+            Applications you have allowed to use your account.
+        </p>
+        @if (Model.UserName is not null)
+        {
+            <p class="text-sm text-gray-600"><span class="font-medium">Signed in as:</span> @Model.UserName</p>
+        }
+    </div>
+
+    @if (Model.Message is not null)
+    {
+        <p class="bg-green-50 border border-green-200 rounded-lg px-4 py-3 text-sm text-green-800">
+            @Model.Message
+        </p>
+    }
+
+    @if (Model.Apps.Count == 0)
+    {
+        <p class="text-sm text-gray-500">
+            No application currently has access to your account.
+        </p>
+    }
+    else
+    {
+        <ul class="list-none m-0 pl-0 space-y-4">
+            @foreach (var app in Model.Apps)
+            {
+                <li class="border border-gray-200 rounded-lg p-4 space-y-3">
+
+                    <div class="space-y-1">
+                        <p class="font-semibold text-gray-800 m-0">@app.DisplayName</p>
+                        @* The client id in plain text, so what is on screen names the same
+                           thing the revoke form below carries. *@
+                        <p class="text-xs text-gray-400 font-mono m-0">@app.ClientId</p>
+                    </div>
+
+                    <p class="text-xs text-gray-500 m-0">
+                        Allowed @When(app.GrantedAt)
+                        @if (app.LastUsedAt is not null)
+                        {
+                            <text>· last used @When(app.LastUsedAt)</text>
+                        }
+                        @if (app.HasOfflineAccess)
+                        {
+                            @* The credential 10.4.9 is about: it keeps working while the
+                               browser is closed, so it is the one worth naming outright. *@
+                            <text>· can keep using your account while you are away</text>
+                        }
+                    </p>
+
+                    @if (app.CanNarrow)
+                    {
+                        <form method="post" action="/Account/Apps/Update" class="space-y-3">
+                            @Html.AntiForgeryToken()
+                            <input type="hidden" name="client_id" value="@app.ClientId" />
+
+                            <ul class="list-none m-0 pl-0 space-y-2">
+                                @foreach (var scope in app.Scopes)
+                                {
+                                    var optional = scope.Scope != "openid";
+                                    <li class="text-sm text-gray-700">
+                                        <label class="flex items-start gap-2">
+                                            @if (optional)
+                                            {
+                                                <input type="checkbox" name="scope" value="@scope.Scope" checked />
+                                            }
+                                            else
+                                            {
+                                                @* Identifying you is what the sign-in is; it is
+                                                   removed by removing the app, not on its own. *@
+                                                <input type="checkbox" checked disabled />
+                                            }
+                                            <span class="flex-1">
+                                                <span class="block font-medium">@scope.Title</span>
+                                                @if (!string.IsNullOrWhiteSpace(scope.Detail))
+                                                {
+                                                    <span class="block text-gray-500">@scope.Detail</span>
+                                                }
+                                                <span class="block text-xs text-gray-400 font-mono">@scope.Scope</span>
+                                            </span>
+                                        </label>
+                                    </li>
+                                }
+                            </ul>
+
+                            <button type="submit"
+                                    class="bg-gray-100 hover:bg-gray-200 text-gray-700 font-semibold py-2 px-4 rounded-lg transition">
+                                Save permissions
+                            </button>
+                        </form>
+                    }
+                    else
+                    {
+                        <ul class="list-none m-0 pl-0 space-y-2">
+                            @foreach (var scope in app.Scopes)
+                            {
+                                <li class="text-sm text-gray-700">
+                                    <span class="block font-medium">@scope.Title</span>
+                                    @if (!string.IsNullOrWhiteSpace(scope.Detail))
+                                    {
+                                        <span class="block text-gray-500">@scope.Detail</span>
+                                    }
+                                    <span class="block text-xs text-gray-400 font-mono">@scope.Scope</span>
+                                </li>
+                            }
+                        </ul>
+
+                        <p class="text-xs text-gray-500 m-0">
+                            This application asks for your permission each time it signs you in,
+                            so there is nothing stored to edit. Remove its access and allow less
+                            the next time it asks.
+                        </p>
+                    }
+
+                    <form method="post" action="/Account/Apps/Revoke">
+                        @Html.AntiForgeryToken()
+                        <input type="hidden" name="client_id" value="@app.ClientId" />
+                        <button type="submit"
+                                class="bg-gray-100 hover:bg-gray-200 text-gray-700 font-semibold py-2 px-4 rounded-lg transition">
+                            Remove access
+                        </button>
+                    </form>
+                </li>
+            }
+        </ul>
+    }
+
+    @* Access tokens are signed JWTs checked against the key and not against storage, so
+       removing access stops the next refresh rather than the token in the application's hand.
+       Saying so is the difference between a page a user can rely on and one that quietly
+       overstates itself. The figure is the lifetime actually in force, read from the built
+       server options rather than from configuration. *@
+    <p class="text-xs text-gray-500 border-t border-gray-200 pt-2 m-0">
+        Removing access takes effect immediately for anything new. Access an application was
+        already given can keep working
+        @if (Model.AccessTokenLifetime is { } lifetime)
+        {
+            <text>for up to @((int)Math.Round(lifetime.TotalMinutes)) minutes</text>
+        }
+        else
+        {
+            <text>until it expires</text>
+        }
+        after that. To end every session and every application at once, use
+        <a class="text-blue-600 hover:underline" href="/Account/Logout">sign out</a>.
+    </p>
+</div>

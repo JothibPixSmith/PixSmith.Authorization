@@ -22,7 +22,6 @@ public sealed class OAuthClient
     public string? LogoUri { get; private set; }
     public ClientType ClientType { get; private set; }
     public bool IsActive { get; private set; }
-    public bool RequireConsent { get; private set; }
     public bool RequirePkce { get; private set; }
     public bool AllowOfflineAccess { get; private set; }
     public int AccessTokenLifetimeSeconds { get; private set; }
@@ -45,7 +44,6 @@ public sealed class OAuthClient
         string? logoUri,
         ClientType clientType,
         bool isActive,
-        bool requireConsent,
         bool requirePkce,
         bool allowOfflineAccess,
         int accessTokenLifetimeSeconds,
@@ -67,7 +65,6 @@ public sealed class OAuthClient
         client.LogoUri = logoUri;
         client.ClientType = clientType;
         client.IsActive = isActive;
-        client.RequireConsent = requireConsent;
         client.RequirePkce = requirePkce;
         client.AllowOfflineAccess = allowOfflineAccess;
         client.AccessTokenLifetimeSeconds = accessTokenLifetimeSeconds;
@@ -101,7 +98,6 @@ public sealed class OAuthClient
             DisplayName = displayName.Trim(),
             ClientType = clientType,
             IsActive = true,
-            RequireConsent = false,
             RequirePkce = clientType == ClientType.Public,
             AllowOfflineAccess = true,
             AccessTokenLifetimeSeconds = 3600,
@@ -135,13 +131,12 @@ public sealed class OAuthClient
     }
 
     public void Update(string displayName, string? description, string? logoUri,
-        bool requireConsent, bool allowOfflineAccess,
+        bool allowOfflineAccess,
         int accessTokenLifetime, int identityTokenLifetime)
     {
         DisplayName = displayName;
         Description = description;
         LogoUri = logoUri;
-        RequireConsent = requireConsent;
         AllowOfflineAccess = allowOfflineAccess;
         AccessTokenLifetimeSeconds = accessTokenLifetime;
         IdentityTokenLifetimeSeconds = identityTokenLifetime;

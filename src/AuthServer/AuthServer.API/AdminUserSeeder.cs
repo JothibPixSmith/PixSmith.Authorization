@@ -1,4 +1,4 @@
-using Microsoft.AspNetCore.Identity;
+﻿using Microsoft.AspNetCore.Identity;
 using PixSmith.Authorization.DataContext;
 using PixSmith.Authorization.Services;
 using PixSmith.Authorization.Services.Interfaces;
@@ -38,6 +38,23 @@ public sealed class AdminUserSeeder(
             ? u
             : email.Split('@')[0];
 
+        // Checked before anything is written. AccountService.RegisterAsync creates the domain
+        // half first and the IdentityUser second, so a password the policy refuses fails
+        // half-way: the seed throws, as it should, but leaves a UserProfile row behind with no
+        // account attached. Validating here means a bad AdminSeed:Password is refused clean,
+        // and the message names the reason rather than making the operator infer it.
+        var candidate = new IdentityUser<Guid> { UserName = username, Email = email };
+        foreach (var validator in userManager.PasswordValidators)
+        {
+            var policy = await validator.ValidateAsync(userManager, candidate, password);
+            if (policy.Succeeded) continue;
+
+            throw new InvalidOperationException(
+                $"AdminSeed:Password for {email} is refused by the Identity password policy: " +
+                string.Join("; ", policy.Errors.Select(e => e.Description)) +
+                " Fix AdminSeed:Password and restart. Nothing was written.");
+        }
+
         // IUserService.RegisterAsync only creates the UserProfile — the IdentityUser row
         // (which AssignRoleAsync depends on) is created by IAccountService.RegisterAsync
         // via UserManager. Calling IUserService directly leaves a profile with no matching
@@ -53,11 +70,22 @@ public sealed class AdminUserSeeder(
             throw new InvalidOperationException(
                 $"Admin seed failed for {email}: {result.Error}. " +
                 "AdminSeed:Password must satisfy the Identity password policy " +
-                "(8+ characters, an uppercase letter, a digit, and a special character). " +
+                "(12+ characters, and not one of the breached passwords in " +
+                "CommonPasswordValidator's list; no digit, uppercase letter or symbol is " +
+                "required). " +
                 "Fix AdminSeed:Email/Username/Password and restart.");
         }
 
-        var roleResult = await adminService.AssignRoleAsync(result.Value!.Id, "Admin", ct);
+        // RegisterAsync answers neutrally so it cannot be used to enumerate accounts, which
+        // means it no longer hands back the new user's id. The seeder resolves it itself —
+        // and this doubles as a check that registration really did create the account, since
+        // a neutral success is also what a pre-existing address returns.
+        var identityUser = await userManager.FindByEmailAsync(email)
+            ?? throw new InvalidOperationException(
+                $"Admin seed reported success for {email} but no such user exists. " +
+                "Fix AdminSeed:Email/Username/Password and restart.");
+
+        var roleResult = await adminService.AssignRoleAsync(identityUser.Id, "Admin", ct);
         if (!roleResult.IsSuccess)
             throw new InvalidOperationException(
                 $"Admin user {email} was created but role assignment failed: {roleResult.Error}. " +
@@ -67,8 +95,7 @@ public sealed class AdminUserSeeder(
         // email: RequireConfirmedEmail=true would otherwise lock out the only admin account
         // on first boot if SMTP isn't configured/reachable yet. The seeder is itself the
         // trusted bootstrap authority, so this isn't bypassing anything a real user relies on.
-        var identityUser = await userManager.FindByIdAsync(result.Value.Id.ToString());
-        if (identityUser is not null && !identityUser.EmailConfirmed)
+        if (!identityUser.EmailConfirmed)
         {
             identityUser.EmailConfirmed = true;
             await userManager.UpdateAsync(identityUser);
