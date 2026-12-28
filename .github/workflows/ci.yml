@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      DOTNET_NOLOGO: true
+      DOTNET_CLI_TELEMETRY_OPTOUT: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Restore
+        run: dotnet restore OAuthSolution.sln
+
+      - name: Build
+        run: dotnet build OAuthSolution.sln --no-restore --configuration Release
+
+      - name: Unit tests
+        run: >
+          dotnet test tests/PixSmith.Authorization.UnitTests
+          --no-build --configuration Release
+          --logger "trx;LogFileName=unit.trx" --results-directory TestResults
+
+      # The integration suite hosts the server in-process (WebApplicationFactory, SQLite),
+      # so it needs no containers. The UI suite drives a real browser against a running
+      # server and is not run here.
+      - name: Integration tests
+        run: >
+          dotnet test tests/PixSmith.Authorization.IntegrationTests
+          --no-build --configuration Release
+          --logger "trx;LogFileName=integration.trx" --results-directory TestResults
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results
+          path: TestResults/*.trx
+          if-no-files-found: ignore

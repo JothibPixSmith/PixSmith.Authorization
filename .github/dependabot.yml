@@ -1,0 +1,29 @@
+version: 2
+updates:
+  - package-ecosystem: nuget
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      # OpenIddict packages must move together; a split upgrade will not build.
+      openiddict:
+        patterns: ["OpenIddict*"]
+      aspnetcore:
+        patterns: ["Microsoft.AspNetCore*", "Microsoft.EntityFrameworkCore*", "Microsoft.Extensions*"]
+
+  # Base images in the Dockerfiles. The nginx and Mailpit pins live in
+  # staging/start.sh and debug/start.sh, which Dependabot cannot read — those
+  # still have to be bumped by hand against the upstream advisories.
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: docker
+    directory: /docker/postgres
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
