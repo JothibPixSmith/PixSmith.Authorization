@@ -1,5 +1,5 @@
 # ── Build stage ──────────────────────────────────────────────────────────────
-FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
+FROM mcr.microsoft.com/dotnet/sdk:11.0 AS build
 WORKDIR /src
 
 # Copy project files first so package restore is cached separately from source.
@@ -66,7 +66,7 @@ ENTRYPOINT ["dotnet", "PixSmith.Authorization.API.dll"]
 #   • Debug configuration with portable PDBs, so breakpoints bind to source
 #   • vsdbg installed, so a debugger can attach to the running process
 #   • Development environment, which enables Swagger and detailed errors
-FROM mcr.microsoft.com/dotnet/sdk:10.0 AS debug
+FROM mcr.microsoft.com/dotnet/sdk:11.0 AS debug
 WORKDIR /app
 
 # vsdbg is what the VS Code C# extension attaches to. Installed at build time so
