@@ -32,7 +32,7 @@
     <PackageReference Include="Microsoft.AspNetCore.Authentication.Google" Version="10.*" />
     <PackageReference Include="Microsoft.AspNetCore.Authentication.MicrosoftAccount" Version="10.*" />
 
-    <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" Version="10.*" />
+    <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" Version="11.*" />
 
     <!-- Transitive pins for packages flagged by NU1903. Both arrive via packages above
          (DataProtection/OpenIddict and Microsoft.Data.Sqlite) that still resolve vulnerable
