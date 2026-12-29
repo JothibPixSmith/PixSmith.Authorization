@@ -74,7 +74,7 @@ fi
 NETWORK="${DOCKER_NETWORK_NAME:-pixsmith-authorization}"
 
 PG_CONTAINER="${PG_CONTAINER:-pixsmith-postgres}"
-PG_IMAGE="${PG_IMAGE:-pixsmith/postgres:17}"
+PG_IMAGE="${PG_IMAGE:-pixsmith/postgres:19}"
 PG_HOST_PORT="${POSTGRES_HOST_PORT:-5432}"
 POSTGRES_USER="${POSTGRES_USER:-postgres}"
 POSTGRES_DB="${POSTGRES_DB:-pixsmith_auth}"
@@ -240,7 +240,7 @@ case "$pg_state" in
             -e APP_DB_USER="$APP_DB_USER" \
             -e APP_DB_PASSWORD="$APP_DB_PASSWORD" \
             -p "127.0.0.1:${PG_HOST_PORT}:5432" \
-            -v pixsmith-postgres-data:/var/lib/postgresql/data \
+            -v pixsmith-postgres-data:/var/lib/postgresql \
             "$PG_IMAGE" >/dev/null
         ok "created"
         ;;

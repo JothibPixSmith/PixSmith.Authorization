@@ -7,6 +7,40 @@ changes; they are called out under **Breaking**.
 
 ## [Unreleased]
 
+### Breaking
+
+- **PostgreSQL 17 → 19, and the data volume moves.** From PostgreSQL 18 the official image keeps
+  its data in `/var/lib/postgresql/<major>/docker` and the volume is mounted at
+  `/var/lib/postgresql`, not `/var/lib/postgresql/data`. Both are changed in
+  `docker-compose.yml`, `debug/start.sh` and `staging/start.sh`. A volume holding 17 data is
+  **refused at startup** with the image's own explanation, whichever path it is mounted at, so
+  nothing starts silently empty.
+  - Debug and staging: the data is disposable. `./debug/stop.sh --purge` or
+    `./staging/stop.sh --purge`, then start again.
+  - Anything you want to keep: dump with the 17 image (`pg_dumpall`) and restore into 19, or
+    run `pg_upgrade`. Do it before pulling this change onto that host.
+- **.NET 10 → 11.** Every project targets `net11.0` and the images are `dotnet/*:11.0`; building
+  needs the .NET 11 SDK. .NET 11 is STS, supported to November 2028 — the same end date as
+  .NET 10 LTS.
+
+### Changed
+
+- OpenIddict 7.5.0 → 7.10.1; ASP.NET Core, EF Core, Npgsql and Microsoft.Extensions 11.x;
+  Serilog.AspNetCore 11; MailKit 4.17 → 5.2 (no behaviour change for this server's use);
+  SQLitePCLRaw 3.0 (required by EF Core 11).
+- Tests use **AwesomeAssertions** in place of FluentAssertions, which moved to a commercial
+  licence at version 8. AwesomeAssertions is the Apache-2.0 fork with the same API.
+- coverlet 10. GitHub Actions moved to current majors (checkout 7, setup-dotnet 6,
+  upload-artifact 7, download-artifact 8, and the Docker actions).
+
+### Security
+
+- `Microsoft.Bcl.Cryptography` pinned to 11.x where OpenIddict brings in 10.0.2
+  (GHSA-jhxf-6qff-p2jg, high). The pin previously sat only in the API project, so the
+  libraries below it still resolved the affected version.
+- The `System.Security.Cryptography.Pkcs` pin is gone: on .NET 11 that assembly is part of the
+  shared framework and is patched with the runtime.
+
 ## [0.1.0] — 2026-12-28
 
 First tagged release. Everything below is new relative to "no release".

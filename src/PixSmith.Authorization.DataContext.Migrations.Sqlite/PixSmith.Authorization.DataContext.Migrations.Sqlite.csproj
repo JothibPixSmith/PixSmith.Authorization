@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFramework>net11.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <RootNamespace>PixSmith.Authorization.DataContext.Migrations.Sqlite</RootNamespace>
@@ -12,19 +12,20 @@
   </ItemGroup>
 
   <ItemGroup>
-    <PackageReference Include="Microsoft.EntityFrameworkCore.Sqlite" Version="10.*" />
-    <PackageReference Include="Microsoft.EntityFrameworkCore.Design" Version="10.*">
+    <PackageReference Include="Microsoft.EntityFrameworkCore.Sqlite" Version="11.*" />
+    <PackageReference Include="Microsoft.EntityFrameworkCore.Design" Version="11.*">
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
       <PrivateAssets>all</PrivateAssets>
     </PackageReference>
 
     <!-- Transitive pin for NU1903: Microsoft.Data.Sqlite resolved a vulnerable SQLitePCLRaw
-         bundle. Floated across the 2.1 patch stream rather than fixed at the version that
-         first carried the fix: EF Core floats on 10.*, and once it started requiring 2.1.14 a
+         bundle. Floated across the patch stream (3.0 since EF Core 11, which requires 3.0.5)
+         rather than fixed at the version that first carried the fix: EF Core floats on its
+         major, and once 10.x started requiring 2.1.14 a
          fixed pin below that became a *downgrade* (NU1605), which fails the build with
          Warning-As-Error and reads as nothing to do with security. Floating keeps the floor
          and cannot be overtaken. -->
-    <PackageReference Include="SQLitePCLRaw.bundle_e_sqlite3" Version="2.1.*" />
+    <PackageReference Include="SQLitePCLRaw.bundle_e_sqlite3" Version="3.0.*" />
   </ItemGroup>
 
 </Project>

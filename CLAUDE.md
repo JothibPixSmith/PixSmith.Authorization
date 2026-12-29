@@ -267,7 +267,7 @@ nginx. The image list is scraped from the `FROM` lines of `Dockerfile` and
 without anybody remembering the step; stage names from multi-stage builds are dropped by
 requiring a registry path in the reference. A failed pull warns and continues, since being
 offline is not a reason to refuse to start (`STAGING_PULL_BASE` / `PULL_BASE_IMAGES` opt out).
-`pixsmith/postgres:17` is now rebuilt every run too — it is one `COPY` over the base, so it
+`pixsmith/postgres:19` is now rebuilt every run too — it is one `COPY` over the base, so it
 costs nothing, and building it only when the tag was absent meant the local image outlived
 every fix to its base.
 
@@ -279,9 +279,13 @@ Mailpit holds captured mail inside the container with no volume at all. It compa
 pinned image is not on this machine" as drift, which is the case a freshly bumped pin lands in
 first and the one an id comparison alone silently skips.
 
-Which images float is a judgement about the branch, not a style: `postgres:17-alpine` and
-`dotnet/*:10.0` float because those branches are maintained and the patch stream is the point
-(.NET 10 is LTS to 2028-11-14; note .NET 9 went end-of-life 2026-11-10). nginx and Mailpit are
+Which images float is a judgement about the branch, not a style: `postgres:19-alpine` and
+`dotnet/*:11.0` float because those branches are maintained and the patch stream is the point
+(.NET 11 is STS, which since .NET 9 means 24 months, to November 2028 — the same end date as
+.NET 10 LTS, which is why moving off LTS cost nothing; note .NET 9 went end-of-life 2026-11-10).
+A major Postgres move is not a tag bump: from 18 the official image keeps its data in
+`/var/lib/postgresql/<major>/docker` and the volume mounts at `/var/lib/postgresql`, and its
+entrypoint refuses to start over an older major's data. nginx and Mailpit are
 pinned exactly — nginx for the reason below, Mailpit because upstream publishes no floating
 minor tag.
 

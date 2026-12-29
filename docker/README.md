@@ -12,7 +12,7 @@ keep their names: that is what the tooling looks for.
 docker/
 ├── .env.example            # copy to ../.env and fill in
 ├── postgres/
-│   ├── Dockerfile          # thin layer over postgres:17-alpine
+│   ├── Dockerfile          # thin layer over postgres:19-alpine
 │   └── init/
 │       └── 01-create-app-role.sh   # creates the least-privilege app role
 └── README.md
@@ -45,15 +45,15 @@ Without the Compose plugin, or when you want the database up before the auth ser
 ```bash
 podman network create pixsmith-authorization        # once
 
-podman build -t pixsmith/postgres:17 docker/postgres
+podman build -t pixsmith/postgres:19 docker/postgres
 
 podman run -d --name pixsmith-postgres \
   --env-file .env \
   --network pixsmith-authorization \
   --network-alias postgres \
   -p 127.0.0.1:5432:5432 \
-  -v pixsmith-postgres-data:/var/lib/postgresql/data \
-  pixsmith/postgres:17
+  -v pixsmith-postgres-data:/var/lib/postgresql \
+  pixsmith/postgres:19
 ```
 
 `--network-alias postgres` is not optional. The auth server's connection string uses
@@ -65,7 +65,7 @@ Verify both halves:
 
 ```bash
 podman inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{$k}} {{$v.Aliases}}{{end}}' pixsmith-postgres
-podman run --rm --network pixsmith-authorization postgres:17-alpine getent hosts postgres
+podman run --rm --network pixsmith-authorization postgres:19-alpine getent hosts postgres
 ```
 
 > **If you created the network by hand, tell Compose about it.** `docker-compose.yml` defaults
