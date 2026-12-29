@@ -168,6 +168,35 @@ e.g. `ConnectionStrings__DefaultConnection` or `Authentication__Google__ClientId
 For a real deployment, inject secrets from your secret store rather than a file on disk.
 [docker/README.md](docker/README.md) has the full details.
 
+### Publishing the image
+
+CI publishes the `runtime` image to Docker Hub as `docker.io/<namespace>/pixsmith-authorization`.
+It pushes the exact image that passed the smoke test; it does not rebuild it.
+
+| Trigger | Tags pushed |
+|---|---|
+| Push to `main` | `main`, `sha-<short>` |
+| Tag `v1.2.3` | `1.2.3`, `1.2`, `latest`, `sha-<short>` |
+
+Pull requests build and smoke-test the image but never push it. To set publishing up, once:
+
+1. On Docker Hub, create the repository `pixsmith-authorization` under your user or organisation.
+   Then create a personal access token with **Read & Write** scope under
+   *Account settings → Personal access tokens*. Don't use your password.
+2. On GitHub, open *Settings → Environments → `container-registry`* and add the secrets
+   `DOCKERHUB_USERNAME` (your Docker Hub username) and `DOCKERHUB_TOKEN` (the token). Environment
+   secrets are readable only by the publish job, and only on `main` and release tags.
+3. Under *Settings → Secrets and variables → Actions → Variables*, add the repository variable
+   `DOCKERHUB_NAMESPACE`: the user or organisation the image lives under. It's a variable, not a
+   secret, because it's part of every tag, and a secret would be masked as `***` in the logs. It
+   has to be a *repository* variable, not one on the environment. The image is named in the build
+   job, which runs without the environment. If the variable is only on the environment, publishing
+   fails and says why.
+
+Until all three are set, a push to `main` warns and publishes nothing. A `v*` tag fails, so a
+release can't look published when it wasn't. A release tag must also match `<Version>` in
+`src/Directory.Build.props`.
+
 ---
 
 ## Configuration Files

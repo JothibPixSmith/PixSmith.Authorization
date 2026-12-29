@@ -23,6 +23,12 @@ changes; they are called out under **Breaking**.
   needs the .NET 11 SDK. .NET 11 is STS, supported to November 2028 — the same end date as
   .NET 10 LTS.
 
+### Added
+
+- **The image is published to Docker Hub.** Pushes to `main` publish `main` and `sha-<short>`;
+  a `v*` tag publishes the version, `major.minor` and `latest`. The pushed image is the one that
+  passed the smoke test, not a rebuild. Set-up is in the README under "Publishing the image".
+
 ### Changed
 
 - OpenIddict 7.5.0 → 7.10.1; ASP.NET Core, EF Core, Npgsql and Microsoft.Extensions 11.x;
