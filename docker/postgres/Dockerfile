@@ -5,10 +5,10 @@
 # credentials, no data, nothing environment-specific, so the same image is safe
 # to promote from dev to production.
 #
-# Alpine keeps the image small; switch to `postgres:17` (Debian) if you need a
+# Alpine keeps the image small; switch to `postgres:19` (Debian) if you need a
 # locale or extension that is not available in the Alpine build.
 
-FROM docker.io/library/postgres:17-alpine
+FROM docker.io/library/postgres:19-alpine
 
 # Scripts in this directory are executed by the official entrypoint exactly once,
 # on first startup, when the data directory is empty. They do NOT run again on a

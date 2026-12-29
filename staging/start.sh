@@ -79,7 +79,7 @@ SUBNET="${STAGING_SUBNET:-172.31.250.0/24}"
 PROXY_IP="${STAGING_PROXY_IP:-172.31.250.10}"
 
 PG_CONTAINER=pixsmith-staging-postgres
-PG_IMAGE=localhost/pixsmith/postgres:17
+PG_IMAGE=localhost/pixsmith/postgres:19
 PG_VOLUME=pixsmith-staging-postgres-data
 POSTGRES_DB=pixsmith_auth
 APP_DB_USER=pixsmith_app
@@ -483,7 +483,7 @@ fi
 # A floating tag only delivers a fix when something pulls it, and `$ENGINE build` reuses
 # whatever base layer is already on the machine for as long as it is there -- no expiry, no
 # notice. That is the mechanism, not the pin, that left the proxy on nginx 1.27.5 for 19
-# months. These bases are deliberately floating (`dotnet/*:10.0`, `postgres:17-alpine`),
+# months. These bases are deliberately floating (`dotnet/*:11.0`, `postgres:19-alpine`),
 # because unlike nginx 1.27 their branches are maintained and the patch stream is the point.
 #
 # The list is read out of the Dockerfiles rather than repeated here, so a new FROM is covered
@@ -521,7 +521,7 @@ step "PostgreSQL: $PG_CONTAINER"
 
 # Rebuilt every run, not just when the tag is absent. It is a single COPY over the base
 # image, so this costs nothing when nothing changed -- and building only when the tag was
-# missing meant the local `pixsmith/postgres:17` outlived every fix to its base, which is the
+# missing meant the local `pixsmith/postgres:19` outlived every fix to its base, which is the
 # same way the proxy pin rotted. Recreating the *container* is a separate matter: the running
 # one is left alone below, so a new image reaches the database at the next recreate.
 $ENGINE build ${BUILD_FORMAT[@]+"${BUILD_FORMAT[@]}"} \
@@ -543,7 +543,7 @@ case "$pg_state" in
             -e POSTGRES_DB="$POSTGRES_DB" \
             -e APP_DB_USER="$APP_DB_USER" \
             -e APP_DB_PASSWORD="$APP_DB_PASSWORD" \
-            -v "$PG_VOLUME":/var/lib/postgresql/data \
+            -v "$PG_VOLUME":/var/lib/postgresql \
             "$PG_IMAGE" >/dev/null
         ok "created"
         ;;
