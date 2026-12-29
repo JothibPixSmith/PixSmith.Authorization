@@ -118,8 +118,20 @@ HEADERS=(-H "Authorization: Bearer $TOKEN"
          -H "X-Provision-Nonce: $NONCE"
          -H "X-Provision-Timestamp: $TIMESTAMP")
 
+# The digest follows each key's curve, as in tools/provision-sign.sh: the server pairs P-256
+# with SHA-256 and P-384 with SHA-384 and refuses the other combinations. This used to sign
+# SHA-256 unconditionally, which kept working only on machines whose keys predated
+# provision-keygen.sh moving to P-384; freshly generated keys got "0 verified".
 for signer in "${SIGNERS[@]}"; do
-    sig="$(printf '%s' "$PAYLOAD" | openssl dgst -sha256 -sign "$KEY_DIR/$signer.key" | openssl base64 -A)"
+    key="$KEY_DIR/$signer.key"
+    curve="$(openssl pkey -in "$key" -noout -text 2>/dev/null | sed -n 's/^ *NIST CURVE: *//p' | head -1)"
+    case "$curve" in
+        P-256) digest=sha256 ;;
+        P-384) digest=sha384 ;;
+        "")    die "could not read a NIST curve from $key — is it an EC private key?" ;;
+        *)     die "$key is on $curve; the server accepts P-256 and P-384 only." ;;
+    esac
+    sig="$(printf '%s' "$PAYLOAD" | openssl dgst "-$digest" -sign "$key" | openssl base64 -A)"
     HEADERS+=(-H "X-Provision-Signature: $signer:$sig")
 done
 
