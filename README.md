@@ -188,7 +188,10 @@ Pull requests build and smoke-test the image but never push it. To set publishin
    secrets are readable only by the publish job, and only on `main` and release tags.
 3. Under *Settings → Secrets and variables → Actions → Variables*, add the repository variable
    `DOCKERHUB_NAMESPACE`: the user or organisation the image lives under. It's a variable, not a
-   secret, because it's part of every tag, and a secret would be masked as `***` in the logs.
+   secret, because it's part of every tag, and a secret would be masked as `***` in the logs. It
+   has to be a *repository* variable, not one on the environment. The image is named in the build
+   job, which runs without the environment. If the variable is only on the environment, publishing
+   fails and says why.
 
 Until all three are set, a push to `main` warns and publishes nothing. A `v*` tag fails, so a
 release can't look published when it wasn't. A release tag must also match `<Version>` in
