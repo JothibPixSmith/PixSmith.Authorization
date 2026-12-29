@@ -33,7 +33,7 @@ RUN dotnet publish src/AuthServer/AuthServer.API/PixSmith.Authorization.API.cspr
     --output /app/publish
 
 # ── Runtime stage ─────────────────────────────────────────────────────────────
-FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS runtime
+FROM mcr.microsoft.com/dotnet/aspnet:11.0 AS runtime
 WORKDIR /app
 
 # /app/data holds the SQLite database and data-protection keys.
