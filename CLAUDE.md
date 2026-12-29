@@ -39,7 +39,8 @@ curl -s http://127.0.0.1:8026/api/v1/message/latest | jq -r '.HTML'
 
 **CI/CD** is `.github/workflows/ci.yml`: `build-and-test` → `docker-image` (builds the `runtime`
 target and boots it with `.github/scripts/smoke-test-image.sh`) → `publish-image` (main and
-`v*` tags only; currently a dry run with placeholder `REGISTRY`/`IMAGE_NAME`). Two traps:
+`v*` tags only; pushes the smoke-tested image itself to Docker Hub, never a rebuild — setup in
+README "Publishing the image"; unconfigured, main warns and a `v*` tag fails). Two traps:
 `build-and-test` is a required check in the `main` ruleset by name, so renaming the job blocks
 every merge; and the Dockerfile's **last** stage is `debug`, so any `docker build` without
 `--target runtime` produces the debugger image. A `v*` tag must equal `<Version>` in
