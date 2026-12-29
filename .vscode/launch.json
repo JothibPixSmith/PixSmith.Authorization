@@ -6,7 +6,7 @@
       "type": "coreclr",
       "request": "launch",
       "preLaunchTask": "build: AuthServer.API",
-      "program": "${workspaceFolder}/src/AuthServer/AuthServer.API/bin/Debug/net10.0/PixSmith.Authorization.API.dll",
+      "program": "${workspaceFolder}/src/AuthServer/AuthServer.API/bin/Debug/net11.0/PixSmith.Authorization.API.dll",
       "args": [],
       "cwd": "${workspaceFolder}/src/AuthServer/AuthServer.API",
       "stopAtEntry": false,

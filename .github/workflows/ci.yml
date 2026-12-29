@@ -40,7 +40,7 @@ jobs:
 
       - uses: actions/setup-dotnet@v6
         with:
-          dotnet-version: 10.0.x
+          dotnet-version: 11.0.x
 
       - name: Restore
         run: dotnet restore OAuthSolution.sln
@@ -96,7 +96,7 @@ jobs:
 
       - name: Image metadata
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           # v1.2.3 → 1.2.3 and 1.2 (and latest); main → main; every build → sha-<short>.
@@ -112,12 +112,12 @@ jobs:
             org.opencontainers.image.licenses=MIT
             org.opencontainers.image.version=${{ steps.version.outputs.version }}
 
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@v4
 
       # The Dockerfile's last stage is `debug` (SDK image, Development, debugger installed), so
       # an untargeted build produces the image that must never be deployed. Always `runtime`.
       - name: Build runtime image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           target: runtime
@@ -162,7 +162,7 @@ jobs:
       contents: read
     steps:
       - name: Download image
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: docker-image
 
@@ -181,7 +181,7 @@ jobs:
       # ── Placeholder ──────────────────────────────────────────────────────────
       # Replace this step with a registry login and push once the registry exists, e.g.:
       #
-      #   - uses: docker/login-action@v3
+      #   - uses: docker/login-action@v4
       #     with:
       #       registry: ${{ env.REGISTRY }}
       #       username: ${{ secrets.REGISTRY_USERNAME }}

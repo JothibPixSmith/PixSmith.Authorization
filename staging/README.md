@@ -293,8 +293,8 @@ branch, and the difference is deliberate:
 |---|---|---|
 | nginx | `1.30.8-alpine`, exact | its minor branches get abandoned; see below |
 | Mailpit | `v1.34.1`, exact | upstream publishes no floating minor tag |
-| `postgres:17-alpine` | floating `17` | the 17 branch is maintained; 17.x is the patch stream |
-| `dotnet/aspnet:10.0`, `dotnet/sdk:10.0` | floating `10.0` | .NET 10 is LTS, supported to 2028-11-14 |
+| `postgres:19-alpine` | floating `19` | the 19 branch is maintained; 19.x is the patch stream |
+| `dotnet/aspnet:11.0`, `dotnet/sdk:11.0` | floating `11.0` | .NET 11 is STS, supported to November 2028 |
 
 **A floating tag only delivers a fix when something pulls it**, and a build reuses whatever base
 layer is already on the machine, with no expiry and no notice. So `start.sh` refreshes the bases

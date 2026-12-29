@@ -212,7 +212,7 @@ offline run:
 PULL_BASE_IMAGES=false ./debug/start.sh     # skip the registry round trip
 ```
 
-`postgres:17-alpine` and `dotnet/*:10.0` float on purpose: both branches are maintained, and
+`postgres:19-alpine` and `dotnet/*:11.0` float on purpose: both branches are maintained, and
 the patch stream is the point. Mailpit is pinned exactly (`v1.34.1`) because upstream publishes
 no floating minor tag.
 
